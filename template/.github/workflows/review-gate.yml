@@ -1,0 +1,394 @@
+# The review gate, unprivileged half.
+#
+# This runs on every pull request with a read-only token and no App key. It runs
+# the profile's test suites and, when the profiles ask for one, an agent review:
+# `chief review` driving Claude Code, plus one Claude Code call that answers the
+# profiles' yes/no questions. It never labels, promotes or posts a status:
+# review-gate-policy.yml does that, from the default branch, when this workflow
+# finishes.
+#
+# Copy to .github/workflows/review-gate.yml, with .github/review-gate/ and
+# .github/review-profiles.yml.
+name: review-gate
+
+on:
+  pull_request:
+    # `edited` is here for one edit in particular: changing the base branch. The
+    # profiles come from the base branch and a commit status is per commit, so a
+    # green status posted against one base would otherwise survive a retarget. It
+    # re-runs the whole pipeline because the policy reads only the newest run.
+    types: [opened, synchronize, reopened, edited]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+# Nothing here writes to the repository, and nothing here holds a secret except
+# the model key, which only the agent review job gets.
+permissions:
+  contents: read
+
+# A review event must not cancel a run for a new push, so the event is in the key.
+concurrency:
+  group: review-gate-${{ github.event.pull_request.number }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  # On a review event nothing in the pull request changed. This job exists so
+  # the run completes and the policy workflow runs on its completion; on a push
+  # it is skipped and the other jobs run.
+  noop:
+    if: github.event_name == 'pull_request_review'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "A review changed; the policy workflow decides what it means."
+
+  # The agent's answers can add a profile, and a profile can require suites, so
+  # the agent review runs before the final plan. Deciding whether it is needed
+  # at all takes the same computation, without answers: that is this job.
+  classify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      agent_review: ${{ steps.plan.outputs.agent_review }}
+    steps:
+      # The base commit, not the pull request: profiles and gate code come from
+      # the branch the pull request wants to merge into.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Install the gate's one dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gate"
+          "$RUNNER_TEMP/gate/bin/pip" install --quiet pyyaml==6.0.4
+
+      - name: Which profiles apply
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          "$RUNNER_TEMP/gate/bin/python" .github/review-gate/gate.py plan
+
+  agent-review:
+    needs: classify
+    if: github.event_name == 'pull_request' && needs.classify.outputs.agent_review == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # The reviewer reads the pull request, so this job holds the model key and
+    # nothing else. It cannot write to GitHub at all: its output is an artifact,
+    # and the privileged workflow reads that as data.
+    permissions:
+      contents: read
+    outputs:
+      answers: ${{ steps.output.outputs.answers }}
+    env:
+      # `chief review`'s default findings path.
+      FINDINGS: .chief/review/findings.yaml
+      # chief publishes no release binaries, so it is compiled from source and
+      # pinned to a commit: no moving branch decides what reviews a pull
+      # request. Bump this deliberately, together with the cache key below.
+      CHIEF_REV: 6a4e3af21b4dde79d9ea5b98d17ac6e265e7bea4
+    steps:
+      # The pull request's own code: this is what the reviewer reads.
+      - uses: actions/checkout@v7
+        with:
+          # The head commit, not GitHub's merge of it into the base: chief
+          # reviews `git merge-base origin/<base> HEAD` against the working
+          # tree, which is the change the pull request proposes.
+          ref: ${{ github.event.pull_request.head.sha }}
+          # Full history, so the merge base with the base branch resolves.
+          fetch-depth: 0
+          # The reviewer never needs a token; keep it out of .git/config.
+          persist-credentials: false
+
+      # The questions prompt comes from the base branch, so a pull request
+      # cannot rewrite the reviewer's instructions.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .review-gate-base
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+
+      # Compiling chief takes a few minutes, and the pin does not change between
+      # runs: the binary is cached under the commit it was built from, so only a
+      # bump pays for the compile.
+      - name: Restore chief
+        id: chief
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/chief
+          key: chief-${{ runner.os }}-${{ env.CHIEF_REV }}
+
+      - name: Install chief
+        if: steps.chief.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked chief --git https://github.com/nareto/chief \
+            --rev "$CHIEF_REV"
+
+      # Claude Code's sandbox needs bubblewrap and socat on Linux. Ubuntu
+      # 24.04's AppArmor policy stops bubblewrap from creating user namespaces,
+      # so this adds the bwrap profile from Claude Code's sandboxing docs
+      # (https://code.claude.com/docs/en/sandboxing).
+      - name: Set up Claude Code's sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
+            sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+            sudo systemctl reload apparmor
+          fi
+
+      # The P0-P3 grading is chief's: the agent only appends findings to a YAML
+      # file, and chief stops once a pass adds nothing. Only the model key is in
+      # the environment; no GitHub token.
+      # --agent-sandbox native keeps Claude Code's own sandbox on: edits are
+      # approved only inside the checkout, shell commands run sandboxed, and
+      # anything that would need an approval is refused. That limits what a
+      # prompt injection in the pull request can do with the key in the
+      # environment.
+      # --respect-limits false: usage-limit pacing reads subscription quotas,
+      # which an API key does not have.
+      - name: Review
+        id: review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          chief review \
+            --agent claude \
+            --model claude-sonnet-5-5 \
+            --agent-sandbox native \
+            --base "origin/$BASE_REF" \
+            --max-loop-iterations 5 \
+            --respect-limits false
+
+      # chief's findings carry `why` where the gate reads `body`, and a missing
+      # findings file is a review that converged with nothing to report. A run
+      # that did not finish produces no findings.json, and nothing below uploads.
+      - name: The findings
+        id: findings
+        if: steps.review.outcome == 'success'
+        run: |
+          set -o pipefail
+          if [ -s "$FINDINGS" ]; then
+            yq -o=json '.findings // []' "$FINDINGS" \
+              | jq -c '[.[] | {severity, file, title, body: .why, line, suggestion}
+                        | with_entries(select(.value != null))]' > findings.json
+          else
+            echo '[]' > findings.json
+          fi
+          jq -e 'type == "array"' findings.json > /dev/null || {
+            echo "::error::could not read chief's findings from $FINDINGS"
+            exit 1
+          }
+          cat findings.json
+
+      # chief has no yes/no questions, so the profiles' `ask_agent` questions
+      # are answered by the Claude Code CLI in a second call. The questions and
+      # the prompt come from the base branch, and the schema is built here
+      # because only the base branch knows the questions.
+      - name: The answers
+        id: questions
+        if: steps.review.outcome == 'success'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          yq -o=json '[.profiles[]? | (.match.ask_agent // []) | .[]] | unique' \
+            .review-gate-base/.github/review-profiles.yml > questions.json
+          if [ "$(jq 'length' questions.json)" = "0" ]; then
+            echo '{}' > answers.json
+            exit 0
+          fi
+          jq -c '{type: "object", additionalProperties: false,
+                   required: .,
+                   properties: (map({(.): {type: "boolean"}}) | add)}' \
+            questions.json > answers-schema.json
+          {
+            cat .review-gate-base/.github/review-gate/questions-prompt.md
+            echo
+            echo "The questions, each answered true or false:"
+            echo
+            jq -r '.[] | "- \(.)"' questions.json
+          } > answers-prompt.md
+          claude -p - \
+            --model claude-sonnet-5-5 \
+            --permission-mode acceptEdits \
+            --settings '{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false}}' \
+            --output-format json \
+            --json-schema "$(cat answers-schema.json)" \
+            < answers-prompt.md > answers-output.json
+          # The answers are the `structured_output` field of the JSON result.
+          # Anything else is a failed run.
+          jq -e '.structured_output | type == "object" and all(.[]; type == "boolean")' \
+            answers-output.json > /dev/null || {
+            echo "::error::the questions run produced no usable structured output"
+            exit 1
+          }
+          jq -c '.structured_output' answers-output.json > answers.json
+
+      # The gate reads one JSON file: `findings` and `answers`. Both parts have
+      # to be there, so a review that half ran leaves the artifact missing, the
+      # policy fails closed on it, and the pull request waits for a person.
+      - name: The agent review
+        id: output
+        if: steps.findings.outcome == 'success' && steps.questions.outcome == 'success'
+        run: |
+          jq -s '{findings: .[0], answers: .[1]}' findings.json answers.json \
+            > agent-review.json
+          cat agent-review.json
+          echo "answers=$(jq -c '.answers' agent-review.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the review
+        if: steps.output.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: agent-review
+          path: agent-review.json
+          retention-days: 30
+
+  plan:
+    needs: [classify, agent-review]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      suites: ${{ steps.plan.outputs.suites }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Install the gate's one dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gate"
+          "$RUNNER_TEMP/gate/bin/pip" install --quiet pyyaml==6.0.4
+
+      # Empty or invalid JSON here is no answers, not a crash: the policy is
+      # what fails closed on a missing agent review.
+      - name: Write the agent's answers
+        env:
+          ANSWERS: ${{ needs.agent-review.outputs.answers }}
+        run: printf '%s' "$ANSWERS" > agent-answers.json
+
+      - name: Which suites to run
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          "$RUNNER_TEMP/gate/bin/python" .github/review-gate/gate.py plan --answers agent-answers.json
+
+  tests:
+    needs: plan
+    if: github.event_name == 'pull_request' && needs.plan.outputs.suites != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The command comes from the suites map on the base branch, and runs
+      # against the pull request's code. That is the point of a suite.
+      - name: ${{ matrix.suite }}
+        id: run
+        run: ${{ matrix.command }}
+
+      # A skipped job counts as a success, so every suite records its own
+      # conclusion and the fan-in job reads them.
+      - name: Record the conclusion
+        if: always()
+        env:
+          SUITE: ${{ matrix.suite }}
+          OUTCOME: ${{ steps.run.outcome }}
+        run: printf '%s' "$OUTCOME" > "$SUITE.txt"
+
+      - name: Upload the conclusion
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: suite-result-${{ matrix.suite }}
+          path: ${{ matrix.suite }}.txt
+          retention-days: 30
+
+  # The only job whose name a ruleset could require, except that the gate posts a
+  # status instead: a skipped job reports success, a status does not lie.
+  tests-done:
+    needs: [plan, tests]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: The plan has to have succeeded
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+        run: |
+          if [ "$PLAN_RESULT" != "success" ]; then
+            echo "::error::the plan job was $PLAN_RESULT, so no suite can be trusted"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v8
+        if: needs.plan.outputs.suites != '[]'
+        with:
+          pattern: suite-result-*
+          path: suite-results
+          merge-multiple: true
+
+      - name: Every planned suite has to have passed
+        env:
+          PLANNED: ${{ needs.plan.outputs.suites }}
+        run: |
+          summary='{}'
+          failed=''
+          for suite in $(jq -r '.[]' <<< "$PLANNED"); do
+            file="suite-results/$suite.txt"
+            if [ -f "$file" ]; then conclusion=$(cat "$file"); else conclusion=missing; fi
+            summary=$(jq --arg s "$suite" --arg c "$conclusion" '. + {($s): $c}' <<< "$summary")
+            [ "$conclusion" = "success" ] || failed="$failed $suite=$conclusion"
+          done
+          jq . <<< "$summary" > tests.json
+          cat tests.json
+          if [ -n "$failed" ]; then
+            echo "::error::planned suites did not pass:$failed"
+            exit 1
+          fi
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tests
+          path: tests.json
+          if-no-files-found: warn
+          retention-days: 30

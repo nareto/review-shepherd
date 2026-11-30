@@ -1,0 +1,108 @@
+# Review profiles: the gate's configuration.
+#
+# A profile says when a pull request is covered by it (`match`) and what has to
+# happen before it merges (`require`). A PR gets the requirements of every
+# profile it matches, and the label of the strictest one, which is the first one
+# listed here. The gate reads this file from the base branch, never from the PR.
+#
+# The example is a blockchain infrastructure company. Replace the paths, teams
+# and commands with yours; the format is documented in docs/profiles.md.
+
+# shadow: label and comment on every PR, block nothing.
+# enforce: post the required status, promote drafts, ask reviewers.
+mode: shadow
+
+# The off switch. true adds one approval from fallback_team to every profile.
+everyone_needs_a_person: false
+fallback_team: engineers
+
+# "New to the code" looks back this far. 12 months is a convention: no study
+# backs a particular number of months.
+history_months: 12
+
+# After this many rounds of agent review with blocking findings, the gate stops
+# asking the agent and asks a person instead.
+max_agent_rounds: 3
+
+# Logins that count as an agent opening a PR on its own, whatever their git
+# author says. Any `*[bot]` account counts too.
+agents:
+  - claude[bot]
+  - copilot-swe-agent
+  - codex
+
+# Suite name -> shell command. These are placeholders: point them at your own
+# test targets. The commands come from this file on the base branch, so a PR
+# cannot change what the gate runs. A suite that does not run fails the gate.
+suites:
+  unit: make test-unit
+  invariants: make test-invariants
+  fuzz: make test-fuzz
+  mutation-on-diff: make mutation-on-diff
+  types: make types
+  lint: make lint
+  e2e-main-journeys: make test-e2e
+  link-check: make link-check
+
+profiles:
+  critical:
+    match:
+      # `.github/**` is here on purpose: a PR that edits the gate cannot loosen
+      # the gate. CI workflow files always need a person.
+      paths:
+        - contracts/**
+        - consensus/**
+        - signer/**
+        - db/migrations/**
+        - .github/**
+      ask_agent:
+        - Does this change who can move funds or sign transactions?
+    require:
+      checks: [unit, invariants, fuzz, mutation-on-diff]
+      agent_review: true
+      approvals: {team: protocol, count: 2}
+
+  user-facing:
+    match:
+      paths:
+        - web/**
+        - wallet/**
+        - mobile/**
+      ask_agent:
+        - Does this change what a user sees or what they sign?
+    require:
+      checks: [unit, e2e-main-journeys]
+      agent_review: true
+      # Two teams. The QA tester approves on the PR's own preview: the same as any
+      # reviewer, but a `qa` team in a Required reviewers ruleset makes it block.
+      approvals:
+        - {team: frontend, count: 1}
+        - {team: qa, count: 1}
+
+  new-to-the-code:
+    match:
+      new_to_the_code: true
+    require:
+      checks: [unit, types, lint]
+      agent_review: true
+      # `engineers` holds every engineer with write access; knows_the_code asks
+      # for one of them who has committed to or reviewed these paths before.
+      approvals: {team: engineers, count: 1, knows_the_code: true}
+
+  standard:
+    match:
+      default: true
+    require:
+      checks: [unit, types, lint]
+      agent_review: true
+
+  docs:
+    match:
+      # every changed file matches
+      only_paths:
+        - docs/**
+        - "**/*.md"
+    require:
+      checks: [link-check]
+      # No agent review: the cheapest PRs stay the cheapest.
+      agent_review: false

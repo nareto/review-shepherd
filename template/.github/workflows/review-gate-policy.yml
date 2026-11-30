@@ -1,0 +1,90 @@
+# The review gate, privileged half.
+#
+# `workflow_run` runs this file from the default branch, so a pull request cannot
+# change it, and this is the only place the App's key exists. It reads the gated
+# workflow's artifacts as data: it never checks out or runs pull request code.
+#
+# Copy to .github/workflows/review-gate-policy.yml. The name in `workflows:`
+# must match the `name:` of review-gate.yml.
+name: review-gate-policy
+
+on:
+  workflow_run:
+    workflows: [review-gate]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  # One decision per head commit. A review event re-triggers the policy for the
+  # same commit, and only a run that starts later has seen the later reviews, so
+  # cancel the older run: the writer that survives is the one with the freshest
+  # facts, and it rewrites the same `review-gate/policy` context. A cancelled
+  # run posts no status, so the context keeps its previous state until the newer
+  # run sets it.
+  group: review-gate-policy-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # The environment holds REVIEW_GATE_APP_ID and REVIEW_GATE_APP_PRIVATE_KEY.
+    # Limit its deployment branches to the default branch: only this workflow,
+    # running that branch's copy of itself, may read them. `deployment: false`
+    # keeps the secrets and the branch rule and records no deployment, so a gate
+    # that runs on every push leaves the Deployments tab alone.
+    environment:
+      name: review-gate
+      deployment: false
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      # The default branch. Never a ref from the event: the event's head is a
+      # pull request's commit, and this job holds a key that writes.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Mint an App token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          # v3 prefers `client-id`, which takes the App's Client ID; `app-id` is
+          # the legacy spelling and is what the environment's secret holds.
+          app-id: ${{ secrets.REVIEW_GATE_APP_ID }}
+          private-key: ${{ secrets.REVIEW_GATE_APP_PRIVATE_KEY }}
+          # Narrow the token to what this job uses. The App's own grant is
+          # wider: `contents: write` is there for marking a draft ready for
+          # review, so this token could push. That is why this job runs from the
+          # default branch and never checks out or runs pull request code.
+          # `members: read` is the one organization permission: the team
+          # membership reads that decide which approvals count, which
+          # `GITHUB_TOKEN` cannot make.
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-statuses: write
+          permission-members: read
+
+      - name: Install the gate's one dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gate"
+          "$RUNNER_TEMP/gate/bin/pip" install --quiet pyyaml==6.0.4
+
+      # GITHUB_TOKEN reads; the App token is what the label, comment, review
+      # request, draft state and commit status are attributed to.
+      - name: Decide and enforce
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REVIEW_GATE_TOKEN: ${{ steps.app.outputs.token }}
+          # The App's login, `<slug>[bot]`. The gate adopts only comments this
+          # login wrote, and an installation token cannot read `/user` to find
+          # it out, so the token action's `app-slug` output names it here.
+          REVIEW_GATE_BOT: ${{ steps.app.outputs.app-slug }}[bot]
+        run: |
+          "$RUNNER_TEMP/gate/bin/python" .github/review-gate/gate.py policy
