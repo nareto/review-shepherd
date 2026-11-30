@@ -40,7 +40,7 @@ def test_newcomer_wallet_ui_gets_both_profiles(config):
         "qa": {"count": 1, "knows_the_code": False},
         "engineers": {"count": 1, "knows_the_code": True},
     }
-    assert requirements["agent_review"] is True
+    assert requirements["ai_review"] is True
 
 
 def test_known_engineer_on_a_wallet_ui_change_keeps_the_qa_approval(config):
@@ -57,7 +57,7 @@ def test_known_engineer_on_a_wallet_ui_change_keeps_the_qa_approval(config):
     }
 
 
-def test_agent_answers_only_add_profiles(config):
+def test_ai_review_answers_only_add_profiles(config):
     without = profiles.compose(
         config, changed_files=["scripts/deploy.sh"], new_to_the_code=False
     )
@@ -65,7 +65,7 @@ def test_agent_answers_only_add_profiles(config):
         config,
         changed_files=["scripts/deploy.sh"],
         new_to_the_code=False,
-        agent_answers={"Does this change who can move funds or sign transactions?": True},
+        ai_answers={"Does this change who can move funds or sign transactions?": True},
     )
 
     assert without["matched"] == ["standard"]
@@ -76,18 +76,18 @@ def test_agent_answers_only_add_profiles(config):
     assert with_answer["requirements"]["approvals"]["protocol"]["count"] == 2
 
 
-def test_agent_answer_false_adds_nothing(config):
+def test_ai_review_answer_false_adds_nothing(config):
     plan = profiles.compose(
         config,
         changed_files=["scripts/deploy.sh"],
         new_to_the_code=False,
-        agent_answers={"Does this change who can move funds or sign transactions?": False},
+        ai_answers={"Does this change who can move funds or sign transactions?": False},
     )
 
     assert plan["matched"] == ["standard"]
 
 
-def test_docs_only_pull_request_skips_the_agent(config):
+def test_docs_only_pull_request_skips_the_ai_review(config):
     plan = profiles.compose(
         config,
         changed_files=["docs/setup.md", "README.md"],
@@ -96,7 +96,7 @@ def test_docs_only_pull_request_skips_the_agent(config):
 
     assert plan["matched"] == ["docs"]
     assert plan["requirements"]["checks"] == ["link-check"]
-    assert plan["requirements"]["agent_review"] is False
+    assert plan["requirements"]["ai_review"] is False
     assert plan["requirements"]["approvals"] == {}
 
 
@@ -109,7 +109,7 @@ def test_a_newcomers_docs_pull_request_still_needs_a_person(config):
 
     assert plan["matched"] == ["new-to-the-code", "docs"]
     assert plan["label"] == "profile:new-to-the-code"
-    assert plan["requirements"]["agent_review"] is True
+    assert plan["requirements"]["ai_review"] is True
     assert plan["requirements"]["approvals"] == {
         "engineers": {"count": 1, "knows_the_code": True}
     }
@@ -130,11 +130,11 @@ def test_standard_is_the_default(config):
 
     assert plan["matched"] == ["standard"]
     assert plan["label"] == "profile:standard"
-    assert plan["requirements"]["agent_review"] is True
+    assert plan["requirements"]["ai_review"] is True
     assert plan["requirements"]["approvals"] == {}
 
 
-def test_agent_authored_pull_request_is_new_to_the_code(config):
+def test_an_agents_pull_request_is_new_to_the_code(config):
     plan = profiles.compose(
         config,
         changed_files=["scripts/deploy.sh"],
@@ -151,6 +151,15 @@ def test_github_config_is_critical(config):
 
     assert plan["matched"] == ["critical"]
     assert plan["requirements"]["approvals"]["protocol"]["count"] == 2
+
+
+def test_the_ai_reviewers_config_is_critical(config):
+    # A pull request cannot loosen the reviewer that judges it.
+    plan = profiles.compose(
+        config, changed_files=[".coderabbit.yaml"], new_to_the_code=False
+    )
+
+    assert plan["matched"] == ["critical"]
 
 
 def test_truncated_file_list_fails_closed_to_critical(config):
@@ -203,9 +212,39 @@ profiles:
     )
 
     assert config["mode"] == "shadow"
+    assert config["ai_reviewer"] == "coderabbit"
     assert config["history_months"] == 12
-    assert config["max_agent_rounds"] == 3
+    assert config["max_ai_review_rounds"] == 3
     assert config["everyone_needs_a_person"] is False
+
+
+def test_the_template_picks_coderabbit(template_text):
+    config = profiles.load(template_text)
+
+    assert config["ai_reviewer"] == "coderabbit"
+
+
+def test_a_known_ai_reviewer_is_accepted(template_text):
+    config = profiles.load(
+        template_text.replace("ai_reviewer: coderabbit", "ai_reviewer: chief")
+    )
+
+    assert config["ai_reviewer"] == "chief"
+
+
+@pytest.mark.parametrize("reviewer", ["reviewdog", "true", "none"])
+def test_an_unknown_ai_reviewer_is_rejected(reviewer):
+    with pytest.raises(ValueError, match="ai_reviewer must be one of coderabbit, chief"):
+        profiles.load(
+            f"""
+ai_reviewer: {reviewer}
+suites: {{unit: make test}}
+profiles:
+  standard:
+    match: {{default: true}}
+    require: {{checks: [unit]}}
+"""
+        )
 
 
 @pytest.mark.parametrize(
@@ -244,6 +283,14 @@ def test_invalid_config_is_rejected(text, message):
     with pytest.raises(ValueError, match=message):
         profiles.load(text)
 
+
+PLAIN_CONFIG = """
+suites: {unit: make test}
+profiles:
+  standard:
+    match: {default: true}
+    require: {checks: [unit]}
+"""
 
 def test_bot_detection():
     assert profiles.is_bot("renovate[bot]")

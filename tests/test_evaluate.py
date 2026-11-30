@@ -1,10 +1,10 @@
 import evaluate
 
 
-def requirement(checks=(), agent_review=False, approvals=None):
+def requirement(checks=(), ai_review=False, approvals=None):
     return {
         "checks": list(checks),
-        "agent_review": agent_review,
+        "ai_review": ai_review,
         "approvals": approvals or {},
     }
 
@@ -14,13 +14,14 @@ def outcome(requirements=None, **overrides):
         "mode": "enforce",
         "requirements": requirements or requirement(),
         "tests": {},
-        "agent": None,
+        "ai_review": None,
+        "ai_reviewer": "chief",
         "reviews": [],
         "team_members": {},
         "author": "alice",
         "head_sha": "head",
         "rounds": 0,
-        "max_agent_rounds": 3,
+        "max_ai_review_rounds": 3,
     }
     kwargs.update(overrides)
     return evaluate.evaluate(**kwargs)
@@ -35,7 +36,11 @@ def review(login, state="APPROVED", commit="head", at="2026-11-01T00:00:00Z", ki
     }
 
 
-def agent_with(*severities):
+def a_coderabbit(state, commit="head", at="2026-11-01T00:00:00Z", kind="Bot"):
+    return review("coderabbitai[bot]", state=state, commit=commit, at=at, kind=kind)
+
+
+def ai_review_with(*severities):
     return {
         "findings": [
             {"severity": severity, "file": "wallet/src/Send.tsx", "title": "t", "body": "b"}
@@ -47,6 +52,17 @@ def agent_with(*severities):
 
 def one_approval():
     return requirement(approvals={"protocol": {"count": 1, "knows_the_code": False}})
+
+
+def coderabbit_outcome(*reviews, **overrides):
+    """A verdict that comes from CodeRabbit's reviews: the artifact holds answers only."""
+    return outcome(
+        requirement(ai_review=True),
+        ai_reviewer="coderabbit",
+        ai_review={"findings": [], "answers": {}},
+        reviews=list(reviews),
+        **overrides,
+    )
 
 
 def test_an_approval_of_the_head_commit_counts():
@@ -100,6 +116,18 @@ def test_bot_approvals_do_not_count():
     )
 
     assert result["approvals"] == {"protocol": 0}
+
+
+def test_coderabbits_approval_is_not_a_persons_approval():
+    # A bot account is never a person, whatever its review's user type says.
+    result = outcome(
+        one_approval(),
+        reviews=[a_coderabbit("APPROVED", kind="User")],
+        team_members={"protocol": {"coderabbitai[bot]"}},
+    )
+
+    assert result["approvals"] == {"protocol": 0}
+    assert result["state"] == "pending"
 
 
 def test_an_approval_from_outside_the_team_does_not_count():
@@ -156,31 +184,34 @@ def test_every_team_a_profile_names_has_to_approve():
     assert both["state"] == "success"
 
 
-def test_missing_agent_output_fails_when_the_profile_needs_it():
-    result = outcome(requirement(agent_review=True))
+def test_missing_ai_review_output_fails_when_the_profile_needs_it():
+    result = outcome(requirement(ai_review=True))
 
     assert result["state"] == "failure"
     assert any("missing" in failure for failure in result["failures"])
 
 
-def test_missing_agent_output_is_fine_when_the_profile_skips_it():
-    assert outcome(requirement(agent_review=False))["state"] == "success"
+def test_missing_ai_review_output_is_fine_when_the_profile_skips_it():
+    assert outcome(requirement(ai_review=False))["state"] == "success"
 
 
-def test_invalid_agent_output_fails_closed():
-    result = outcome(requirement(agent_review=True), agent={"findings": "nope"})
+def test_invalid_ai_review_output_fails_closed():
+    result = outcome(requirement(ai_review=True), ai_review={"findings": "nope"})
 
     assert result["state"] == "failure"
     assert any("not the expected JSON" in failure for failure in result["failures"])
+    assert result["ai_review_state"] == "invalid"
+    assert result["promote"] is False
 
 
 def test_a_malformed_finding_fails_closed():
     result = outcome(
-        requirement(agent_review=True),
-        agent={"findings": [{"severity": "P1", "title": "no file"}]},
+        requirement(ai_review=True),
+        ai_review={"findings": [{"severity": "P1", "title": "no file"}]},
     )
 
     assert result["state"] == "failure"
+    assert result["promote"] is False
 
 
 def test_a_suite_that_did_not_run_fails_closed():
@@ -203,13 +234,13 @@ def test_a_failing_suite_fails():
 
 
 def test_p0_blocks_and_p2_does_not():
-    blocked = outcome(requirement(agent_review=True), agent=agent_with("P0"))
+    blocked = outcome(requirement(ai_review=True), ai_review=ai_review_with("P0"))
     assert blocked["state"] == "failure"
     assert len(blocked["blocking"]) == 1
     assert blocked["demote"] is True
     assert blocked["promote"] is False
 
-    allowed = outcome(requirement(agent_review=True), agent=agent_with("P2", "P3"))
+    allowed = outcome(requirement(ai_review=True), ai_review=ai_review_with("P2", "P3"))
     assert allowed["state"] == "success"
     assert allowed["promote"] is True
     assert allowed["demote"] is False
@@ -219,11 +250,11 @@ def test_shadow_mode_never_fails():
     result = outcome(
         requirement(
             checks=["unit"],
-            agent_review=True,
+            ai_review=True,
             approvals={"protocol": {"count": 2, "knows_the_code": False}},
         ),
         mode="shadow",
-        agent=agent_with("P0"),
+        ai_review=ai_review_with("P0"),
         tests=None,
     )
 
@@ -234,19 +265,115 @@ def test_shadow_mode_never_fails():
 
 
 def test_the_round_cap_asks_for_a_person():
-    early = outcome(requirement(agent_review=True), agent=agent_with("P1"), rounds=2)
+    early = outcome(requirement(ai_review=True), ai_review=ai_review_with("P1"), rounds=2)
     assert early["state"] == "failure"
     assert early["demote"] is True
 
-    capped = outcome(requirement(agent_review=True), agent=agent_with("P1"), rounds=3)
+    capped = outcome(requirement(ai_review=True), ai_review=ai_review_with("P1"), rounds=3)
     assert capped["state"] == "pending"
     assert capped["promote"] is True
     assert capped["demote"] is False
     assert any("a person" in reason for reason in capped["reasons"])
 
 
-def test_an_agent_review_with_nothing_blocking_promotes_the_draft():
-    result = outcome(requirement(agent_review=True), agent=agent_with())
+def test_an_ai_review_with_nothing_blocking_promotes_the_draft():
+    result = outcome(requirement(ai_review=True), ai_review=ai_review_with())
+
+    assert result["state"] == "success"
+    assert result["promote"] is True
+
+
+def test_a_missing_ai_review_leaves_the_draft_alone():
+    for reviewer in ("chief", "coderabbit"):
+        result = outcome(requirement(ai_review=True), ai_reviewer=reviewer)
+
+        assert result["ai_review_state"] == "missing"
+        assert result["promote"] is False
+
+
+def test_coderabbit_waiting_for_this_commit_leaves_the_draft_alone():
+    result = coderabbit_outcome(a_coderabbit("APPROVED", commit="earlier"))
+
+    assert result["state"] == "pending"
+    assert result["ai_review_state"] == "waiting"
+    assert result["promote"] is False
+    assert "AI review: waiting for CodeRabbit's review of head" in result["pending"]
+
+
+def test_coderabbit_waiting_without_any_review_leaves_the_draft_alone():
+    result = coderabbit_outcome()
+
+    assert result["ai_review_state"] == "waiting"
+    assert result["promote"] is False
+
+
+def test_coderabbit_approving_the_head_promotes_the_draft():
+    result = coderabbit_outcome(a_coderabbit("APPROVED"))
+
+    assert result["state"] == "success"
+    assert result["ai_review_state"] == "clear"
+    assert result["blocking"] == []
+    assert result["promote"] is True
+
+
+def test_coderabbit_requesting_changes_blocks_until_the_round_cap():
+    blocked = coderabbit_outcome(a_coderabbit("CHANGES_REQUESTED"))
+
+    assert blocked["state"] == "failure"
+    assert len(blocked["blocking"]) == 1
+    assert blocked["demote"] is True
+    assert blocked["promote"] is False
+    assert "AI review: CodeRabbit requested changes" in blocked["reasons"]
+
+    capped = coderabbit_outcome(a_coderabbit("CHANGES_REQUESTED"), rounds=3)
+    assert capped["state"] == "pending"
+    assert capped["demote"] is False
+    assert capped["promote"] is True
+    assert any("round(s) of AI review" in reason for reason in capped["reasons"])
+
+
+def test_the_latest_coderabbit_decision_is_the_one_that_counts():
+    changes_later = coderabbit_outcome(
+        a_coderabbit("APPROVED", at="2026-11-01T00:00:00Z"),
+        a_coderabbit("CHANGES_REQUESTED", at="2026-11-01T01:00:00Z"),
+    )
+    assert changes_later["state"] == "failure"
+    assert len(changes_later["blocking"]) == 1
+
+    approval_later = coderabbit_outcome(
+        a_coderabbit("CHANGES_REQUESTED", at="2026-11-01T00:00:00Z"),
+        a_coderabbit("APPROVED", at="2026-11-01T01:00:00Z"),
+    )
+    assert approval_later["state"] == "success"
+
+
+def test_a_review_that_is_not_a_decision_is_ignored():
+    # A comment does not cancel an approval, and a dismissal does not withdraw a
+    # change request: only APPROVED and CHANGES_REQUESTED are decisions.
+    commented = coderabbit_outcome(
+        a_coderabbit("APPROVED", at="2026-11-01T00:00:00Z"),
+        a_coderabbit("COMMENTED", at="2026-11-01T01:00:00Z"),
+        a_coderabbit("DISMISSED", at="2026-11-01T02:00:00Z"),
+    )
+    assert commented["state"] == "success"
+
+    dismissed_change_request = coderabbit_outcome(
+        a_coderabbit("CHANGES_REQUESTED", at="2026-11-01T00:00:00Z"),
+        a_coderabbit("DISMISSED", at="2026-11-01T01:00:00Z"),
+    )
+    assert dismissed_change_request["state"] == "failure"
+    assert len(dismissed_change_request["blocking"]) == 1
+
+
+def test_coderabbit_mode_ignores_the_artifacts_findings():
+    # With `ai_reviewer: coderabbit` the artifact carries the answers, and its
+    # findings are CodeRabbit's, which come from the reviews API instead.
+    result = outcome(
+        requirement(ai_review=True),
+        ai_reviewer="coderabbit",
+        ai_review=ai_review_with("P0"),
+        reviews=[a_coderabbit("APPROVED")],
+    )
 
     assert result["state"] == "success"
     assert result["promote"] is True

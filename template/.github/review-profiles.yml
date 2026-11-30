@@ -14,21 +14,25 @@
 #   paths            at least one changed file matches a glob.
 #   only_paths       every changed file matches a glob, and there is one.
 #   new_to_the_code  the author is new here, or an agent opened the PR.
-#   ask_agent        yes/no questions the agent answers about the change.
-#                    One `true` answer matches; a missing answer is `false`.
+#   ask_ai_reviewer  yes/no questions the AI review answers about the
+#                    change. One `true` answer matches; a missing answer is
+#                    `false`.
 #   default          the floor: applies when no condition about the PR
-#                    matched. An agent answer alone does not remove it.
+#                    matched. An AI review answer alone does not remove it.
 #
 # require: the union of the profiles that matched.
 #   checks        suite names from `suites`.
-#   agent_review  the agent review has to exist, with no P0 or P1 finding.
+#   ai_review     the AI review has to exist, and to have nothing blocking:
+#                 CodeRabbit's reviews of the head commit, or chief's P0 and
+#                 P1 findings.
 #   approvals     {team, count, knows_the_code}, one mapping or a list of
 #                 them. Per team the highest count wins. knows_the_code asks
 #                 for someone who committed to or reviewed those paths.
 #
-# Every key is checked. An unknown key, a suite name outside [a-z0-9._-], a
-# required suite that `suites` does not define, or a missing default profile
-# is an error, and the gate fails closed: the policy posts a failing status.
+# Every key is checked. An unknown key, an `ai_reviewer` that is neither
+# `coderabbit` nor `chief`, a suite name outside [a-z0-9._-], a required suite
+# that `suites` does not define, or a missing default profile is an error, and
+# the gate fails closed: the policy posts a failing status.
 #
 # Globs: `*` matches within one path segment, `**` across segments, so
 # `**/*.md` also matches README.md. Paths are repo-relative.
@@ -41,6 +45,11 @@
 # enforce: post the required status, promote drafts, ask reviewers.
 mode: shadow
 
+# Who writes the AI review's findings: `coderabbit` (the default) reads
+# CodeRabbit's own approvals and change requests, `chief` runs chief in the
+# workflow. Either way, one Claude Code call answers `ask_ai_reviewer`.
+ai_reviewer: coderabbit
+
 # The off switch. true adds one approval from fallback_team to every profile.
 everyone_needs_a_person: false
 fallback_team: engineers
@@ -49,9 +58,9 @@ fallback_team: engineers
 # backs a particular number of months.
 history_months: 12
 
-# After this many rounds of agent review with blocking findings, the gate stops
-# asking the agent and asks a person instead.
-max_agent_rounds: 3
+# After this many rounds of AI review with blocking findings, the gate stops
+# waiting on the AI and asks a person instead. Applies to both reviewers.
+max_ai_review_rounds: 3
 
 # Logins that count as an agent opening a PR on its own, whatever their git
 # author says. Any `*[bot]` account counts too.
@@ -76,19 +85,21 @@ suites:
 profiles:
   critical:
     match:
-      # `.github/**` is here on purpose: a PR that edits the gate cannot loosen
-      # the gate. CI workflow files always need a person.
+      # `.github/**` and `.coderabbit.yaml` are here on purpose: a PR that edits
+      # the gate, or the reviewer's own configuration, cannot loosen the gate.
+      # CI workflow files always need a person.
       paths:
         - contracts/**
         - consensus/**
         - signer/**
         - db/migrations/**
         - .github/**
-      ask_agent:
+        - .coderabbit.yaml
+      ask_ai_reviewer:
         - Does this change who can move funds or sign transactions?
     require:
       checks: [unit, invariants, fuzz, mutation-on-diff]
-      agent_review: true
+      ai_review: true
       approvals: {team: protocol, count: 2}
 
   user-facing:
@@ -97,11 +108,11 @@ profiles:
         - web/**
         - wallet/**
         - mobile/**
-      ask_agent:
+      ask_ai_reviewer:
         - Does this change what a user sees or what they sign?
     require:
       checks: [unit, e2e-main-journeys]
-      agent_review: true
+      ai_review: true
       # Two teams. The QA tester approves on the PR's own preview: the same as any
       # reviewer, but a `qa` team in a Required reviewers ruleset makes it block.
       approvals:
@@ -113,7 +124,7 @@ profiles:
       new_to_the_code: true
     require:
       checks: [unit, types, lint]
-      agent_review: true
+      ai_review: true
       # `engineers` holds every engineer with write access; knows_the_code asks
       # for one of them who has committed to or reviewed these paths before.
       approvals: {team: engineers, count: 1, knows_the_code: true}
@@ -123,7 +134,7 @@ profiles:
       default: true
     require:
       checks: [unit, types, lint]
-      agent_review: true
+      ai_review: true
 
   docs:
     match:
@@ -133,5 +144,5 @@ profiles:
         - "**/*.md"
     require:
       checks: [link-check]
-      # No agent review: the cheapest PRs stay the cheapest.
-      agent_review: false
+      # No AI review: the cheapest PRs stay the cheapest.
+      ai_review: false

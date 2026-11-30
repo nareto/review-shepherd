@@ -1,14 +1,16 @@
 # The review gate, unprivileged half.
 #
 # This runs on every pull request with a read-only token and no App key. It runs
-# the profile's test suites and, when the profiles ask for one, an agent review:
-# `chief review` driving Claude Code, plus one Claude Code call that answers the
-# profiles' yes/no questions. It never labels, promotes or posts a status:
-# review-gate-policy.yml does that, from the default branch, when this workflow
-# finishes.
+# the profile's test suites and, when the profiles ask for one, an AI review. The
+# findings are CodeRabbit's own reviews, which the policy reads from GitHub, or,
+# with `ai_reviewer: chief`, `chief review` driving Claude Code here. In both
+# modes one Claude Code call answers the profiles' yes/no questions. It never
+# labels, promotes or posts a status: review-gate-policy.yml does that, from the
+# default branch, when this workflow finishes.
 #
 # Copy to .github/workflows/review-gate.yml, with .github/review-gate/ and
-# .github/review-profiles.yml.
+# .github/review-profiles.yml, and .coderabbit.yaml at the repository root for
+# the default AI reviewer.
 name: review-gate
 
 on:
@@ -19,10 +21,13 @@ on:
     # re-runs the whole pipeline because the policy reads only the newest run.
     types: [opened, synchronize, reopened, edited]
   pull_request_review:
+    # CodeRabbit submits its review on this event, so this is what re-runs the
+    # gate once its verdict is in: the job below does nothing, and the policy
+    # workflow reads CodeRabbit's reviews for the head commit.
     types: [submitted, dismissed]
 
 # Nothing here writes to the repository, and nothing here holds a secret except
-# the model key, which only the agent review job gets.
+# the model key, which only the AI review job gets.
 permissions:
   contents: read
 
@@ -41,8 +46,8 @@ jobs:
     steps:
       - run: echo "A review changed; the policy workflow decides what it means."
 
-  # The agent's answers can add a profile, and a profile can require suites, so
-  # the agent review runs before the final plan. Deciding whether it is needed
+  # The AI review's answers can add a profile, and a profile can require suites,
+  # so the AI review runs before the final plan. Deciding whether it is needed
   # at all takes the same computation, without answers: that is this job.
   classify:
     if: github.event_name == 'pull_request'
@@ -52,7 +57,8 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      agent_review: ${{ steps.plan.outputs.agent_review }}
+      ai_review: ${{ steps.plan.outputs.ai_review }}
+      ai_reviewer: ${{ steps.plan.outputs.ai_reviewer }}
     steps:
       # The base commit, not the pull request: profiles and gate code come from
       # the branch the pull request wants to merge into.
@@ -75,9 +81,9 @@ jobs:
         run: |
           "$RUNNER_TEMP/gate/bin/python" .github/review-gate/gate.py plan
 
-  agent-review:
+  ai-review:
     needs: classify
-    if: github.event_name == 'pull_request' && needs.classify.outputs.agent_review == 'true'
+    if: github.event_name == 'pull_request' && needs.classify.outputs.ai_review == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # The reviewer reads the pull request, so this job holds the model key and
@@ -88,6 +94,9 @@ jobs:
     outputs:
       answers: ${{ steps.output.outputs.answers }}
     env:
+      # Which AI reviews the change: CodeRabbit's reviews are read by the policy
+      # workflow, so only the questions run here; chief runs below.
+      AI_REVIEWER: ${{ needs.classify.outputs.ai_reviewer }}
       # `chief review`'s default findings path.
       FINDINGS: .chief/review/findings.yaml
       # chief publishes no release binaries, so it is compiled from source and
@@ -124,13 +133,14 @@ jobs:
       # bump pays for the compile.
       - name: Restore chief
         id: chief
+        if: env.AI_REVIEWER == 'chief'
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/chief
           key: chief-${{ runner.os }}-${{ env.CHIEF_REV }}
 
       - name: Install chief
-        if: steps.chief.outputs.cache-hit != 'true'
+        if: env.AI_REVIEWER == 'chief' && steps.chief.outputs.cache-hit != 'true'
         run: |
           cargo install --locked chief --git https://github.com/nareto/chief \
             --rev "$CHIEF_REV"
@@ -168,6 +178,7 @@ jobs:
       # which an API key does not have.
       - name: Review
         id: review
+        if: env.AI_REVIEWER == 'chief'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           BASE_REF: ${{ github.base_ref }}
@@ -185,7 +196,7 @@ jobs:
       # that did not finish produces no findings.json, and nothing below uploads.
       - name: The findings
         id: findings
-        if: steps.review.outcome == 'success'
+        if: env.AI_REVIEWER == 'chief' && steps.review.outcome == 'success'
         run: |
           set -o pipefail
           if [ -s "$FINDINGS" ]; then
@@ -201,18 +212,18 @@ jobs:
           }
           cat findings.json
 
-      # chief has no yes/no questions, so the profiles' `ask_agent` questions
-      # are answered by the Claude Code CLI in a second call. The questions and
-      # the prompt come from the base branch, and the schema is built here
-      # because only the base branch knows the questions.
+      # Neither reviewer answers the profiles' yes/no questions, so they are
+      # answered by the Claude Code CLI in a second call, in both modes. The
+      # questions and the prompt come from the base branch, and the schema is
+      # built here because only the base branch knows the questions.
       - name: The answers
         id: questions
-        if: steps.review.outcome == 'success'
+        if: env.AI_REVIEWER == 'coderabbit' || steps.review.outcome == 'success'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           BASE_REF: ${{ github.base_ref }}
         run: |
-          yq -o=json '[.profiles[]? | (.match.ask_agent // []) | .[]] | unique' \
+          yq -o=json '[.profiles[]? | (.match.ask_ai_reviewer // []) | .[]] | unique' \
             .review-gate-base/.github/review-profiles.yml > questions.json
           if [ "$(jq 'length' questions.json)" = "0" ]; then
             echo '{}' > answers.json
@@ -248,25 +259,32 @@ jobs:
       # The gate reads one JSON file: `findings` and `answers`. Both parts have
       # to be there, so a review that half ran leaves the artifact missing, the
       # policy fails closed on it, and the pull request waits for a person.
-      - name: The agent review
+      # CodeRabbit's findings are its own reviews, which the policy reads from
+      # GitHub, so this artifact carries the answers and an empty findings list.
+      - name: The AI review
         id: output
-        if: steps.findings.outcome == 'success' && steps.questions.outcome == 'success'
+        if: >-
+          steps.questions.outcome == 'success' &&
+          (env.AI_REVIEWER == 'coderabbit' || steps.findings.outcome == 'success')
         run: |
+          if [ "$AI_REVIEWER" = "coderabbit" ]; then
+            echo '[]' > findings.json
+          fi
           jq -s '{findings: .[0], answers: .[1]}' findings.json answers.json \
-            > agent-review.json
-          cat agent-review.json
-          echo "answers=$(jq -c '.answers' agent-review.json)" >> "$GITHUB_OUTPUT"
+            > ai-review.json
+          cat ai-review.json
+          echo "answers=$(jq -c '.answers' ai-review.json)" >> "$GITHUB_OUTPUT"
 
       - name: Upload the review
         if: steps.output.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
-          name: agent-review
-          path: agent-review.json
+          name: ai-review
+          path: ai-review.json
           retention-days: 30
 
   plan:
-    needs: [classify, agent-review]
+    needs: [classify, ai-review]
     if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -288,11 +306,11 @@ jobs:
           "$RUNNER_TEMP/gate/bin/pip" install --quiet pyyaml==6.0.4
 
       # Empty or invalid JSON here is no answers, not a crash: the policy is
-      # what fails closed on a missing agent review.
-      - name: Write the agent's answers
+      # what fails closed on a missing AI review.
+      - name: Write the AI review's answers
         env:
-          ANSWERS: ${{ needs.agent-review.outputs.answers }}
-        run: printf '%s' "$ANSWERS" > agent-answers.json
+          ANSWERS: ${{ needs.ai-review.outputs.answers }}
+        run: printf '%s' "$ANSWERS" > ai-answers.json
 
       - name: Which suites to run
         id: plan
@@ -301,7 +319,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          "$RUNNER_TEMP/gate/bin/python" .github/review-gate/gate.py plan --answers agent-answers.json
+          "$RUNNER_TEMP/gate/bin/python" .github/review-gate/gate.py plan --answers ai-answers.json
 
   tests:
     needs: plan

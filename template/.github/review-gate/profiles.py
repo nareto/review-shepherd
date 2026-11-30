@@ -12,19 +12,26 @@ from functools import lru_cache
 import yaml
 
 MODES = ("shadow", "enforce")
+# Who writes the AI review's findings: CodeRabbit's own GitHub reviews, or
+# chief in the unprivileged workflow. Unset means CodeRabbit.
+CODERABBIT = "coderabbit"
+CHIEF = "chief"
+AI_REVIEWERS = (CODERABBIT, CHIEF)
+DEFAULT_AI_REVIEWER = CODERABBIT
 TOP_LEVEL = {
     "mode",
+    "ai_reviewer",
     "everyone_needs_a_person",
     "fallback_team",
     "history_months",
-    "max_agent_rounds",
+    "max_ai_review_rounds",
     "agents",
     "suites",
     "profiles",
 }
 PROFILE_KEYS = {"match", "require"}
-MATCH_KEYS = {"paths", "only_paths", "new_to_the_code", "ask_agent", "default"}
-REQUIRE_KEYS = {"checks", "agent_review", "approvals"}
+MATCH_KEYS = {"paths", "only_paths", "new_to_the_code", "ask_ai_reviewer", "default"}
+REQUIRE_KEYS = {"checks", "ai_review", "approvals"}
 APPROVAL_KEYS = {"team", "count", "knows_the_code"}
 
 
@@ -38,6 +45,11 @@ def load(text):
     mode = data.get("mode", "shadow")
     if mode not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}, not {mode!r}")
+    ai_reviewer = data.get("ai_reviewer", DEFAULT_AI_REVIEWER)
+    if ai_reviewer not in AI_REVIEWERS:
+        raise ValueError(
+            f"ai_reviewer must be one of {', '.join(AI_REVIEWERS)}, not {ai_reviewer!r}"
+        )
 
     suites = data.get("suites")
     if not isinstance(suites, dict) or not suites:
@@ -67,10 +79,13 @@ def load(text):
 
     config = {
         "mode": mode,
+        "ai_reviewer": ai_reviewer,
         "everyone_needs_a_person": everyone,
         "fallback_team": fallback_team,
         "history_months": _positive(data.get("history_months", 12), "history_months"),
-        "max_agent_rounds": _positive(data.get("max_agent_rounds", 3), "max_agent_rounds"),
+        "max_ai_review_rounds": _positive(
+            data.get("max_ai_review_rounds", 3), "max_ai_review_rounds"
+        ),
         "agents": [str(agent).lower() for agent in agents],
         "suites": suites,
         "profiles": {},
@@ -108,11 +123,13 @@ def _load_match(raw, name):
         "paths": _strings(raw.get("paths", []), f"profile {name!r}'s paths"),
         "only_paths": _strings(raw.get("only_paths", []), f"profile {name!r}'s only_paths"),
         "new_to_the_code": bool(raw.get("new_to_the_code", False)),
-        "ask_agent": _strings(raw.get("ask_agent", []), f"profile {name!r}'s ask_agent"),
+        "ask_ai_reviewer": _strings(
+            raw.get("ask_ai_reviewer", []), f"profile {name!r}'s ask_ai_reviewer"
+        ),
         "default": is_default,
     }
     if not any((match["paths"], match["only_paths"], match["new_to_the_code"],
-                match["ask_agent"], match["default"])):
+                match["ask_ai_reviewer"], match["default"])):
         raise ValueError(f"profile {name!r}'s match has no condition")
     return match
 
@@ -130,7 +147,7 @@ def _load_require(raw, suites, name):
 
     return {
         "checks": checks,
-        "agent_review": bool(raw.get("agent_review", False)),
+        "ai_review": bool(raw.get("ai_review", False)),
         "approvals": _load_approvals(raw.get("approvals"), name),
     }
 
@@ -158,15 +175,15 @@ def _load_approvals(raw, name):
     return approvals
 
 
-def compose(config, *, changed_files, new_to_the_code, agent_answers=None,
+def compose(config, *, changed_files, new_to_the_code, ai_answers=None,
             files_truncated=False):
     """Which profiles the pull request matches, and what that requires.
 
     A profile matches when any of its conditions holds, so a PR gets the
     requirements of every profile it matches. The label is the strictest match,
     which is the first one in the file. The default profile applies only when no
-    condition about the PR itself matched. Agent answers can add matches, never
-    remove one.
+    condition about the PR itself matched. The AI review's answers can add
+    matches, never remove one.
     """
     order = config["profile_order"]
     default = config["default_profile"]
@@ -184,12 +201,12 @@ def compose(config, *, changed_files, new_to_the_code, agent_answers=None,
         for name in order:
             if name != default and _matches(
                 config["profiles"][name]["match"], changed_files,
-                new_to_the_code, agent_answers or {}
+                new_to_the_code, ai_answers or {}
             ):
                 chosen.add(name)
         if not facts:
             # The default profile is the floor for a PR that no fact about it
-            # matched; an agent answer alone does not replace that floor.
+            # matched; an AI review answer alone does not replace that floor.
             chosen.add(default)
         matched = [name for name in order if name in chosen]
 
@@ -203,13 +220,13 @@ def compose(config, *, changed_files, new_to_the_code, agent_answers=None,
 
 def merge_requirements(config, matched):
     """The union of the matched profiles' requirements."""
-    checks, approvals, agent_review = [], {}, False
+    checks, approvals, ai_review = [], {}, False
     for name in matched:
         require = config["profiles"][name]["require"]
         for check in require["checks"]:
             if check not in checks:
                 checks.append(check)
-        agent_review = agent_review or require["agent_review"]
+        ai_review = ai_review or require["ai_review"]
         for wanted in require["approvals"]:
             current = approvals.setdefault(
                 wanted["team"], {"count": 0, "knows_the_code": False}
@@ -224,10 +241,10 @@ def merge_requirements(config, matched):
         current = approvals.setdefault(team, {"count": 0, "knows_the_code": False})
         current["count"] = max(current["count"], 1)
 
-    return {"checks": checks, "agent_review": agent_review, "approvals": approvals}
+    return {"checks": checks, "ai_review": ai_review, "approvals": approvals}
 
 
-def _matches(match, changed_files, new_to_the_code, agent_answers):
+def _matches(match, changed_files, new_to_the_code, ai_answers):
     if any(glob_match(pattern, path) for pattern in match["paths"]
            for path in changed_files):
         return True
@@ -238,7 +255,7 @@ def _matches(match, changed_files, new_to_the_code, agent_answers):
         return True
     if match["new_to_the_code"] and new_to_the_code:
         return True
-    return any(agent_answers.get(question) is True for question in match["ask_agent"])
+    return any(ai_answers.get(question) is True for question in match["ask_ai_reviewer"])
 
 
 def glob_match(pattern, path):

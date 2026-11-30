@@ -1,7 +1,7 @@
 """The gate command line.
 
 `plan` reads the profiles from the checked-out base commit and tells the
-unprivileged workflow which agent review and which test suites the PR needs.
+unprivileged workflow which AI review and which test suites the PR needs.
 `policy` runs from the default branch in the privileged workflow, reads the
 first workflow's output as data, and posts `review-gate/policy`.
 
@@ -33,9 +33,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
 
-    plan = commands.add_parser("plan", help="which profiles, suites and agent review a PR needs")
+    plan = commands.add_parser("plan", help="which profiles, suites and AI review a PR needs")
     plan.add_argument("--config", default=CONFIG_PATH)
-    plan.add_argument("--answers", help="the agent review's JSON, if it has run")
+    plan.add_argument("--answers", help="the AI review's answers, if the questions ran")
 
     commands.add_parser("policy", help="decide, label, comment and post the status")
 
@@ -61,7 +61,7 @@ def cmd_plan(args):
         config,
         changed_files=files,
         new_to_the_code=_new_to_the_code(client, repo, config, pull_request, files),
-        agent_answers=answers,
+        ai_answers=answers,
         files_truncated=truncated,
     )
 
@@ -74,7 +74,8 @@ def cmd_plan(args):
             ]
         }),
         "suites": json.dumps(requirements["checks"]),
-        "agent_review": _bool(requirements["agent_review"]),
+        "ai_review": _bool(requirements["ai_review"]),
+        "ai_reviewer": config["ai_reviewer"],
     })
     print(f"{plan['label']}: matched {', '.join(plan['matched'])}")
     return 0
@@ -123,13 +124,13 @@ def cmd_policy(args):
         return 0
 
     files, truncated = github.changed_files(reader, repo, number)
-    agent, tests = _run_outputs(reader, repo, head_sha)
-    answers = agent.get("answers") if isinstance(agent, dict) else None
+    ai_review, tests = _run_outputs(reader, repo, head_sha)
+    answers = ai_review.get("answers") if isinstance(ai_review, dict) else None
     plan = profiles.compose(
         config,
         changed_files=files,
         new_to_the_code=_new_to_the_code(reader, repo, config, pull_request, files),
-        agent_answers=answers if isinstance(answers, dict) else None,
+        ai_answers=answers if isinstance(answers, dict) else None,
         files_truncated=truncated,
     )
     requirements = plan["requirements"]
@@ -157,14 +158,15 @@ def cmd_policy(args):
         return evaluate.evaluate(
             mode=config["mode"],
             requirements=requirements,
+            ai_review=ai_review,
+            ai_reviewer=config["ai_reviewer"],
             tests=tests,
-            agent=agent,
             reviews=reviews,
             team_members=teams,
             author=pull_request["user"]["login"],
             head_sha=head_sha,
             rounds=len(blocking_shas),
-            max_agent_rounds=config["max_agent_rounds"],
+            max_ai_review_rounds=config["max_ai_review_rounds"],
             knows_the_code=known,
         )
 
@@ -187,7 +189,7 @@ def cmd_policy(args):
     github.set_label(writer, repo, number, plan["label"])
     github.upsert_comment(
         writer, repo, number, MARKER,
-        _comment(config, plan, result, tests, agent, head_sha, blocking_shas),
+        _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas),
         bot,
     )
 
@@ -206,16 +208,16 @@ def cmd_policy(args):
 
 
 def _run_outputs(reader, repo, head_sha):
-    """The agent review and the test results of the last pull_request run for this commit."""
+    """The AI review and the test results of the last pull_request run for this commit."""
     run = github.completed_run(reader, repo, WORKFLOW_FILE, head_sha, "pull_request")
     found = github.artifacts(reader, repo, run["id"]) if run else {}
-    agent = github.artifact_json(reader, found.get("agent-review"))
+    ai_review = github.artifact_json(reader, found.get("ai-review"))
     tests = github.artifact_json(reader, found.get("tests"))
     if not isinstance(tests, dict) or not all(
         isinstance(value, str) for value in tests.values()
     ):
         tests = None
-    return (agent if isinstance(agent, dict) else None), tests
+    return (ai_review if isinstance(ai_review, dict) else None), tests
 
 
 def _ask_a_person(reader, writer, repo, config, plan, result, pull_request, files, teams):
@@ -280,7 +282,7 @@ def _new_to_the_code(client, repo, config, pull_request, files):
 # --- the comment and the status -------------------------------------------
 
 
-def _comment(config, plan, result, tests, agent, head_sha, blocking_shas):
+def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas):
     requirements = plan["requirements"]
     matched = ", ".join(f"`{name}`" for name in plan["matched"])
     lines = [
@@ -299,14 +301,8 @@ def _comment(config, plan, result, tests, agent, head_sha, blocking_shas):
     lines += ["| Requirement | State |", "| --- | --- |"]
     for suite in requirements["checks"]:
         lines.append(f"| Tests: `{suite}` | {(tests or {}).get(suite, 'did not run')} |")
-    if requirements["agent_review"]:
-        if agent is None:
-            review_state = "missing: the gate fails closed"
-        elif result["blocking"]:
-            review_state = f"{len(result['blocking'])} blocking (P0/P1)"
-        else:
-            review_state = "no blocking findings"
-        lines.append(f"| Agent review | {review_state} |")
+    if requirements["ai_review"]:
+        lines.append(f"| AI review | {_ai_review_cell(config, result)} |")
     for team, wanted in requirements["approvals"].items():
         lines.append(
             f"| {wanted['count']} approval(s) from `{team}` | "
@@ -324,11 +320,11 @@ def _comment(config, plan, result, tests, agent, head_sha, blocking_shas):
             f"`{plan['matched'][0]}`.",
         ]
 
-    findings = (agent or {}).get("findings") or []
+    findings = (ai_review or {}).get("findings") or []
     if isinstance(findings, list) and findings:
         ordered = [f for f in findings if f.get("severity") in ("P0", "P1")]
         ordered += [f for f in findings if f.get("severity") not in ("P0", "P1")]
-        lines += ["", "<details><summary>Agent review findings</summary>", ""]
+        lines += ["", "<details><summary>AI review findings</summary>", ""]
         for finding in ordered[:20]:
             lines.append(
                 f"- **{finding.get('severity')}** `{finding.get('file')}` "
@@ -349,7 +345,7 @@ def _describe(config, plan, result):
     if config["mode"] == "shadow":
         wanted = []
         if result["blocking"]:
-            wanted.append(f"fix {len(result['blocking'])} P0/P1 finding(s)")
+            wanted.append(_blocking_wanted(config, result))
         wanted += plan["requirements"]["checks"]
         wanted += [
             f"{approval['count']} from {team}"
@@ -361,8 +357,35 @@ def _describe(config, plan, result):
     return (result["failures"] or result["pending"] or result["reasons"] or ["blocked"])[0]
 
 
+def _ai_review_cell(config, result):
+    """The AI review's row in the comment: why it passed, or where it is stuck."""
+    state = result["ai_review_state"]
+    if state == "missing":
+        return "missing: the gate fails closed"
+    if state == "invalid":
+        return "output not in the expected shape: the gate fails closed"
+    if state == "waiting":
+        return f"waiting for {_reviewer_name(config)}'s review of this commit"
+    if state == "blocking":
+        if config["ai_reviewer"] == profiles.CODERABBIT:
+            return "CodeRabbit requested changes"
+        return f"{len(result['blocking'])} blocking (P0/P1)"
+    return "nothing blocking"
+
+
+def _blocking_wanted(config, result):
+    """What the shadow comment says a blocking AI review would require."""
+    if config["ai_reviewer"] == profiles.CODERABBIT:
+        return "fix CodeRabbit's requested changes"
+    return f"fix {len(result['blocking'])} P0/P1 finding(s)"
+
+
+def _reviewer_name(config):
+    return "CodeRabbit" if config["ai_reviewer"] == profiles.CODERABBIT else "chief"
+
+
 def _blocking_shas(comment):
-    """The head commits that already had blocking agent findings."""
+    """The head commits that already had blocking AI review findings."""
     if not comment:
         return []
     body = comment.get("body") or ""
