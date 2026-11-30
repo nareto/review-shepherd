@@ -6,7 +6,36 @@
 # listed here. The gate reads this file from the base branch, never from the PR.
 #
 # The example is a blockchain infrastructure company. Replace the paths, teams
-# and commands with yours; the format is documented in docs/profiles.md.
+# and commands with yours.
+#
+# Key reference (what the comments below do not already explain)
+#
+# match: a profile matches when ANY of these holds.
+#   paths            at least one changed file matches a glob.
+#   only_paths       every changed file matches a glob, and there is one.
+#   new_to_the_code  the author is new here, or an agent opened the PR.
+#   ask_agent        yes/no questions the agent answers about the change.
+#                    One `true` answer matches; a missing answer is `false`.
+#   default          the floor: applies when no condition about the PR
+#                    matched. An agent answer alone does not remove it.
+#
+# require: the union of the profiles that matched.
+#   checks        suite names from `suites`.
+#   agent_review  the agent review has to exist, with no P0 or P1 finding.
+#   approvals     {team, count, knows_the_code}, one mapping or a list of
+#                 them. Per team the highest count wins. knows_the_code asks
+#                 for someone who committed to or reviewed those paths.
+#
+# Every key is checked. An unknown key, a suite name outside [a-z0-9._-], a
+# required suite that `suites` does not define, or a missing default profile
+# is an error, and the gate fails closed: the policy posts a failing status.
+#
+# Globs: `*` matches within one path segment, `**` across segments, so
+# `**/*.md` also matches README.md. Paths are repo-relative.
+#
+# "New to the code" comes from the GitHub API, not git log: the author's
+# commits on the changed files' directories and the merged PRs they reviewed,
+# within `history_months`. A PR from a login in `agents`, or any bot, is new.
 
 # shadow: label and comment on every PR, block nothing.
 # enforce: post the required status, promote drafts, ask reviewers.

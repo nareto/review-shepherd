@@ -2,7 +2,7 @@
 
 You are a coding agent. This repository is a working example of a GitHub review gate that labels pull requests with a profile and blocks the merge until the profile's requirements are met. Your job is to install it in the repository you are working in, with as little invention as possible.
 
-Read this file first, then `docs/profiles.md` for the format and `docs/security.md` for why the files look the way they do. Do not redesign the gate. The Python under `template/.github/review-gate/` is meant to be copied byte for byte: it is tested, and the tests are the reason it can be trusted.
+Read this file first, then the comments at the top of `template/.github/review-profiles.yml` for the format, and the README's "Why two workflows" and "What it trusts, and what it doesn't" sections for why the files look the way they do. Do not redesign the gate. The Python under `template/.github/review-gate/` is meant to be copied byte for byte: it is tested, and the tests are the reason it can be trusted.
 
 ## What "done" means
 
