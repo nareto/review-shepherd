@@ -1,16 +1,17 @@
-# The review gate, privileged half.
+# The review enforcer, privileged half.
 #
 # `workflow_run` runs this file from the default branch, so a pull request cannot
-# change it, and this is the only place the App's key exists. It reads the gated
-# workflow's artifacts as data: it never checks out or runs pull request code.
+# change it, and this is the only place the App's key exists. It reads the
+# checked workflow's artifacts as data: it never checks out or runs pull request
+# code.
 #
-# Copy to .github/workflows/review-gate-policy.yml. The name in `workflows:`
-# must match the `name:` of review-gate.yml.
-name: review-gate-policy
+# Copy to .github/workflows/review-decide.yml. The name in `workflows:` must
+# match the `name:` of review-check.yml.
+name: review-decide
 
 on:
   workflow_run:
-    workflows: [review-gate]
+    workflows: [review-check]
     types: [completed]
 
 permissions:
@@ -18,26 +19,27 @@ permissions:
   actions: read
 
 concurrency:
-  # One decision per head commit. A review event re-triggers the policy for the
-  # same commit, and only a run that starts later has seen the later reviews, so
+  # One decision per head commit. A review event re-triggers this for the same
+  # commit, and only a run that starts later has seen the later reviews, so
   # cancel the older run: the writer that survives is the one with the freshest
-  # facts, and it rewrites the same `review-gate/policy` context. A cancelled
-  # run posts no status, so the context keeps its previous state until the newer
-  # run sets it.
-  group: review-gate-policy-${{ github.event.workflow_run.head_sha }}
+  # facts, and it rewrites the same `review-enforcer/decision` context. A
+  # cancelled run posts no status, so the context keeps its previous state until
+  # the newer run sets it.
+  group: review-decide-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: true
 
 jobs:
-  policy:
+  decide:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # The environment holds REVIEW_GATE_APP_ID and REVIEW_GATE_APP_PRIVATE_KEY.
-    # Limit its deployment branches to the default branch: only this workflow,
-    # running that branch's copy of itself, may read them. `deployment: false`
-    # keeps the secrets and the branch rule and records no deployment, so a gate
-    # that runs on every push leaves the Deployments tab alone.
+    # The environment holds REVIEW_ENFORCER_APP_ID and
+    # REVIEW_ENFORCER_APP_PRIVATE_KEY. Limit its deployment branches to the
+    # default branch: only this workflow, running that branch's copy of itself,
+    # may read them. `deployment: false` keeps the secrets and the branch rule
+    # and records no deployment, so an enforcer that runs on every push leaves
+    # the Deployments tab alone.
     environment:
-      name: review-gate
+      name: review-enforcer
       deployment: false
     permissions:
       contents: read
@@ -56,8 +58,8 @@ jobs:
         with:
           # v3 prefers `client-id`, which takes the App's Client ID; `app-id` is
           # the legacy spelling and is what the environment's secret holds.
-          app-id: ${{ secrets.REVIEW_GATE_APP_ID }}
-          private-key: ${{ secrets.REVIEW_GATE_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.REVIEW_ENFORCER_APP_ID }}
+          private-key: ${{ secrets.REVIEW_ENFORCER_APP_PRIVATE_KEY }}
           # Narrow the token to what this job uses. The App's own grant is
           # wider: `contents: write` is there for marking a draft ready for
           # review, so this token could push. That is why this job runs from the
@@ -71,20 +73,20 @@ jobs:
           permission-statuses: write
           permission-members: read
 
-      - name: Install the gate's one dependency
+      - name: Install the enforcer's one dependency
         run: |
-          python3 -m venv "$RUNNER_TEMP/gate"
-          "$RUNNER_TEMP/gate/bin/pip" install --quiet pyyaml==6.0.4
+          python3 -m venv "$RUNNER_TEMP/enforcer"
+          "$RUNNER_TEMP/enforcer/bin/pip" install --quiet pyyaml==6.0.4
 
-      # GITHUB_TOKEN reads; the App token is what the label, comment, review
+      # GITHUB_TOKEN reads; the App token is what the labels, comment, review
       # request, draft state and commit status are attributed to.
       - name: Decide and enforce
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          REVIEW_GATE_TOKEN: ${{ steps.app.outputs.token }}
-          # The App's login, `<slug>[bot]`. The gate adopts only comments this
-          # login wrote, and an installation token cannot read `/user` to find
-          # it out, so the token action's `app-slug` output names it here.
-          REVIEW_GATE_BOT: ${{ steps.app.outputs.app-slug }}[bot]
+          REVIEW_ENFORCER_TOKEN: ${{ steps.app.outputs.token }}
+          # The App's login, `<slug>[bot]`. The enforcer adopts only comments
+          # this login wrote, and an installation token cannot read `/user` to
+          # find it out, so the token action's `app-slug` output names it here.
+          REVIEW_ENFORCER_BOT: ${{ steps.app.outputs.app-slug }}[bot]
         run: |
-          "$RUNNER_TEMP/gate/bin/python" .github/review-gate/gate.py policy
+          "$RUNNER_TEMP/enforcer/bin/python" .github/review-enforcer/enforcer.py decide

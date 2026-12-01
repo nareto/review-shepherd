@@ -46,7 +46,6 @@ def ai_review_with(*severities):
             {"severity": severity, "file": "wallet/src/Send.tsx", "title": "t", "body": "b"}
             for severity in severities
         ],
-        "answers": {},
     }
 
 
@@ -55,11 +54,11 @@ def one_approval():
 
 
 def coderabbit_outcome(*reviews, **overrides):
-    """A verdict that comes from CodeRabbit's reviews: the artifact holds answers only."""
+    """A verdict that comes from CodeRabbit's reviews: the artifact holds findings only."""
     return outcome(
         requirement(ai_review=True),
         ai_reviewer="coderabbit",
-        ai_review={"findings": [], "answers": {}},
+        ai_review={"findings": []},
         reviews=list(reviews),
         **overrides,
     )
@@ -366,8 +365,8 @@ def test_a_review_that_is_not_a_decision_is_ignored():
 
 
 def test_coderabbit_mode_ignores_the_artifacts_findings():
-    # With `ai_reviewer: coderabbit` the artifact carries the answers, and its
-    # findings are CodeRabbit's, which come from the reviews API instead.
+    # With `ai_reviewer: coderabbit` the findings are CodeRabbit's, which come
+    # from the reviews API instead of the artifact.
     result = outcome(
         requirement(ai_review=True),
         ai_reviewer="coderabbit",

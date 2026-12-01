@@ -1,10 +1,10 @@
-# CodeRabbit's settings, for the gate's default AI reviewer.
+# CodeRabbit's settings, for the enforcer's default AI reviewer.
 #
 # Copy to `.coderabbit.yaml` at the repository root. A pull request stays a
-# draft until the gate promotes it, so auto_review.drafts is what gets an
+# draft until the enforcer promotes it, so auto_review.drafts is what gets an
 # unreviewed draft reviewed; automatic approvals are what turns CodeRabbit into a
 # verdict: it requests changes while something blocks, and approves the commit it
-# reviewed once nothing does. The gate reads that approval, not CodeRabbit's
+# reviewed once nothing does. The enforcer reads that approval, not CodeRabbit's
 # check.
 #
 # `.coderabbit.yaml` is in the `critical` profile, and the repository setting
@@ -13,7 +13,7 @@
 # and a pull request could loosen its own review.
 reviews:
   auto_review:
-    drafts: true                   # CodeRabbit skips draft PRs by default; the gate opens every PR as a draft
+    drafts: true                   # CodeRabbit skips draft PRs by default; the enforcer opens every PR as a draft
   auto_approvals:
     enabled: true                  # request changes on blocking findings, approve the reviewed commit once fixed
     min_blocking_severity: major   # block on Major and Critical findings

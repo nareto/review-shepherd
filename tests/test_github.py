@@ -80,16 +80,16 @@ def test_an_artifact_that_is_missing_or_too_big_is_no_output():
 
 
 def test_a_comment_the_app_did_not_write_is_not_adopted():
-    marker = "<!-- review-gate:policy -->"
+    marker = "<!-- review-enforcer:decision -->"
 
     def handler(path, params):
         return [
             {"id": 1, "user": {"login": "mallory"}, "body": marker},
-            {"id": 2, "user": {"login": "review-gate[bot]"}, "body": f"{marker} ours"},
+            {"id": 2, "user": {"login": "review-enforcer[bot]"}, "body": f"{marker} ours"},
         ]
 
     comment = github.find_comment(
-        FakeClient(handler), "o/r", 1, marker, "review-gate[bot]"
+        FakeClient(handler), "o/r", 1, marker, "review-enforcer[bot]"
     )
 
     assert comment["id"] == 2
@@ -97,10 +97,14 @@ def test_a_comment_the_app_did_not_write_is_not_adopted():
 
 def test_a_marker_with_no_app_comment_behind_it_is_no_comment():
     def handler(path, params):
-        return [{"id": 1, "user": {"login": "mallory"}, "body": "<!-- review-gate:policy -->"}]
+        return [
+            {"id": 1, "user": {"login": "mallory"},
+             "body": "<!-- review-enforcer:decision -->"}
+        ]
 
     comment = github.find_comment(
-        FakeClient(handler), "o/r", 1, "<!-- review-gate:policy -->", "review-gate[bot]"
+        FakeClient(handler), "o/r", 1, "<!-- review-enforcer:decision -->",
+        "review-enforcer[bot]",
     )
 
     assert comment is None
@@ -118,3 +122,51 @@ def test_the_newest_items_survive_the_limit():
     assert len(newest) == 150
     assert newest[0]["id"] == 150 and newest[-1]["id"] == 299
     assert len(client.calls) == 3
+
+
+class RecordingClient:
+    """A client that records writes and answers the label list."""
+
+    def __init__(self, existing):
+        self.existing = existing
+        self.calls = []
+
+    def get(self, path, **params):
+        self.calls.append(("GET", path, params))
+        return self.existing
+
+    def post(self, path, payload=None):
+        self.calls.append(("POST", path, payload))
+
+    def delete(self, path):
+        self.calls.append(("DELETE", path, None))
+
+
+def test_setting_the_labels_writes_all_of_them():
+    client = RecordingClient([])
+
+    github.set_labels(client, "o/r", 1, ["profile:critical", "profile:docs"])
+
+    assert ("POST", "/repos/o/r/issues/1/labels",
+            {"labels": ["profile:critical", "profile:docs"]}) in client.calls
+
+
+def test_setting_the_labels_removes_the_stale_ones_and_leaves_the_rest():
+    client = RecordingClient([
+        {"name": "profile:docs"}, {"name": "bug"}, {"name": "profile:critical"}
+    ])
+
+    github.set_labels(client, "o/r", 1, ["profile:critical", "profile:standard"])
+
+    deletes = [call for call in client.calls if call[0] == "DELETE"]
+    assert deletes == [
+        ("DELETE", "/repos/o/r/issues/1/labels/profile%3Adocs", None)
+    ]
+
+
+def test_setting_no_labels_only_removes_the_stale_ones():
+    client = RecordingClient([{"name": "profile:docs"}])
+
+    github.set_labels(client, "o/r", 1, [])
+
+    assert [call[0] for call in client.calls] == ["GET", "DELETE"]

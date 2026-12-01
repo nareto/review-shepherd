@@ -1,6 +1,6 @@
 """Whether one pull request's composed requirements are met.
 
-Pure logic: it takes the facts the gate collected and returns a state plus the
+Pure logic: it takes the facts the enforcer collected and returns a state plus the
 reasons a person would want to read. Fail closed everywhere: a required input
 that is missing is a failure, never a pass.
 """
@@ -14,7 +14,7 @@ BLOCKING = ("P0", "P1")
 # CodeRabbit reviews as a bot, so its approval is never a person's approval. With
 # automatic approvals on it submits CHANGES_REQUESTED while something blocks and
 # APPROVED of the reviewed commit once nothing does; that review, for this
-# commit, is the gate's verdict. Its check run is not: it fails open on a review
+# commit, is the enforcer's verdict. Its check run is not: it fails open on a review
 # that was skipped or rate-limited.
 CODERABBIT_LOGIN = "coderabbitai[bot]"
 CODERABBIT_CHANGES_REQUESTED = {
@@ -93,7 +93,7 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
         # A draft goes to people once the AI review has nothing blocking to say,
         # and also when the round cap sends it there. A review that is missing or
         # still running is neither: promoting on it pings code owners about code
-        # the gate has not finished looking at.
+        # the enforcer has not finished looking at.
         "promote": ai_state in ("not-required", "clear") or rounds_exhausted,
         "demote": bool(blocking) and not rounds_exhausted,
         "approvals": approvals,

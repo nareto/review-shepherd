@@ -1,6 +1,6 @@
-"""A thin GitHub REST and GraphQL client for the gate.
+"""A thin GitHub REST and GraphQL client for the enforcer.
 
-Only the endpoints the gate uses, standard library only. The gate runs with two
+Only the endpoints the enforcer uses, standard library only. It runs with two
 tokens: the workflow's `GITHUB_TOKEN` for reads and the App's installation
 token for the writes that must show up as the App (label, comment, review
 request, draft state, commit status).
@@ -85,7 +85,7 @@ class Client:
             "Authorization": f"Bearer {self.token}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "review-gate",
+            "User-Agent": "review-enforcer",
         }
 
 
@@ -251,22 +251,27 @@ def labels(client, repo, number):
     return [label["name"] for label in paginate(client, f"/repos/{repo}/issues/{number}/labels")]
 
 
-def set_label(client, repo, number, label):
-    """Set the one profile label, removing the others the gate set before."""
+def set_labels(client, repo, number, wanted):
+    """Set every profile label, removing the ones the enforcer set before.
+
+    Labels outside `profile:` are left alone: people and other tools own those.
+    """
+    wanted = list(dict.fromkeys(wanted))
     for existing in labels(client, repo, number):
-        if existing.startswith("profile:") and existing != label:
+        if existing.startswith("profile:") and existing not in wanted:
             client.delete(
                 f"/repos/{repo}/issues/{number}/labels/"
                 + urllib.parse.quote(existing, safe="")
             )
-    client.post(f"/repos/{repo}/issues/{number}/labels", payload={"labels": [label]})
+    if wanted:
+        client.post(f"/repos/{repo}/issues/{number}/labels", payload={"labels": wanted})
 
 
 def find_comment(client, repo, number, marker, author):
-    """The gate's own comment on the PR: its marker, and the App as its author.
+    """The enforcer's own comment on the PR: its marker, and the App as its author.
 
-    Anyone can comment the marker, and the gate cannot edit a comment it does
-    not own, so a comment written by anyone else is not adopted.
+    Anyone can comment the marker, and the enforcer cannot edit a comment it
+    does not own, so a comment written by anyone else is not adopted.
     """
     for comment in paginate(
         client, f"/repos/{repo}/issues/{number}/comments", limit=300, newest=True
@@ -311,7 +316,7 @@ def open_review_counts(client, repo, logins):
 def commit_status(client, repo, sha, state, description, target_url=None):
     payload = {
         "state": state,
-        "context": "review-gate/policy",
+        "context": "review-enforcer/decision",
         "description": description[:140],
     }
     if target_url:

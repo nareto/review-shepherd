@@ -1,9 +1,10 @@
-# Review profiles: the gate's configuration.
+# Review profiles: the enforcer's configuration.
 #
-# A profile says when a pull request is covered by it (`match`) and what has to
-# happen before it merges (`require`). A PR gets the requirements of every
-# profile it matches, and the label of the strictest one, which is the first one
-# listed here. The gate reads this file from the base branch, never from the PR.
+# A profile says which pull requests it matches (`match`) and what has to
+# happen before they merge (`require`). A PR gets the requirements of every
+# profile it matches, and one `profile:<name>` label for each, so the order the
+# profiles are written in doesn't matter. The enforcer reads this file from the
+# base branch, never from the PR.
 #
 # The example is a blockchain infrastructure company. Replace the paths, teams
 # and commands with yours.
@@ -11,14 +12,21 @@
 # Key reference (what the comments below do not already explain)
 #
 # match: a profile matches when ANY of these holds.
-#   paths            at least one changed file matches a glob.
-#   only_paths       every changed file matches a glob, and there is one.
+#   any_file_in      at least one changed file matches a glob.
+#   every_file_in    every changed file matches a glob, and there is at least
+#                    one.
 #   new_to_the_code  the author is new here, or an agent opened the PR.
-#   ask_ai_reviewer  yes/no questions the AI review answers about the
-#                    change. One `true` answer matches; a missing answer is
-#                    `false`.
+#   ask_classifier   yes/no questions the classifier answers about the change.
+#                    One `true` answer matches; a missing answer is `false`,
+#                    and a classifier that cannot answer fails the enforcer.
 #   default          the floor: applies when no condition about the PR
-#                    matched. An AI review answer alone does not remove it.
+#                    matched. A classifier answer alone does not remove it.
+#
+# skip_classifier: a profile-level key next to `match` and `require`. true says
+# a change that matches this profile is never worth the classifier's reading,
+# so no question is asked at all. Only allowed when the match is `every_file_in`
+# and nothing else: on a profile that also matches by glob, one file that does
+# not match would switch the questions off for every other profile.
 #
 # require: the union of the profiles that matched.
 #   checks        suite names from `suites`.
@@ -29,10 +37,25 @@
 #                 them. Per team the highest count wins. knows_the_code asks
 #                 for someone who committed to or reviewed those paths.
 #
-# Every key is checked. An unknown key, an `ai_reviewer` that is neither
-# `coderabbit` nor `chief`, a suite name outside [a-z0-9._-], a required suite
-# that `suites` does not define, or a missing default profile is an error, and
-# the gate fails closed: the policy posts a failing status.
+# Two AI steps, with a setting and a job each:
+#   ai_reviewer        `coderabbit` or `chief`: who finds the bugs. Unset means
+#                      `coderabbit`.
+#   classifier         `jev` or `claude`: who answers `ask_classifier`. Unset
+#                      means `jev`.
+#   classifier_threshold  Jev's answer counts as yes at or above this
+#                      probability; a number strictly between 0 and 1, 0.3 by
+#                      default. TypeSafe's docs suggest 0.7 for a yes and 0.3
+#                      for a no, and say to lower the threshold when missing a
+#                      true yes is expensive: here a yes only adds
+#                      requirements, so anything that is not a clear no counts
+#                      as yes.
+#
+# Every key is checked, and an unknown key is an error, not a default: a typo
+# must never read as "no such condition". So is an `ai_reviewer` or a
+# `classifier` outside its list, a suite name outside [a-z0-9._-], a required
+# suite that `suites` does not define, a missing default profile, or
+# `skip_classifier` on a profile whose match is more than `every_file_in`. The
+# enforcer then fails closed: the decision workflow posts a failing status.
 #
 # Globs: `*` matches within one path segment, `**` across segments, so
 # `**/*.md` also matches README.md. Paths are repo-relative.
@@ -47,8 +70,17 @@ mode: shadow
 
 # Who writes the AI review's findings: `coderabbit` (the default) reads
 # CodeRabbit's own approvals and change requests, `chief` runs chief in the
-# workflow. Either way, one Claude Code call answers `ask_ai_reviewer`.
+# workflow.
 ai_reviewer: coderabbit
+
+# Who answers `ask_classifier`, in its own job with its own key: `jev` (the
+# default) asks TypeSafe's System One API with `TYPESAFE_API_KEY`, `claude` runs
+# Claude Code with `ANTHROPIC_API_KEY`.
+classifier: jev
+
+# A Jev answer is a yes at or above this probability. Lower it to add
+# requirements more eagerly, raise it to add them less.
+classifier_threshold: 0.3
 
 # The off switch. true adds one approval from fallback_team to every profile.
 everyone_needs_a_person: false
@@ -58,7 +90,7 @@ fallback_team: engineers
 # backs a particular number of months.
 history_months: 12
 
-# After this many rounds of AI review with blocking findings, the gate stops
+# After this many rounds of AI review with blocking findings, the enforcer stops
 # waiting on the AI and asks a person instead. Applies to both reviewers.
 max_ai_review_rounds: 3
 
@@ -71,7 +103,7 @@ agents:
 
 # Suite name -> shell command. These are placeholders: point them at your own
 # test targets. The commands come from this file on the base branch, so a PR
-# cannot change what the gate runs. A suite that does not run fails the gate.
+# cannot change what the enforcer runs. A suite that does not run fails it.
 suites:
   unit: make test-unit
   invariants: make test-invariants
@@ -86,16 +118,16 @@ profiles:
   critical:
     match:
       # `.github/**` and `.coderabbit.yaml` are here on purpose: a PR that edits
-      # the gate, or the reviewer's own configuration, cannot loosen the gate.
+      # the enforcer, or the reviewer's own configuration, cannot loosen it.
       # CI workflow files always need a person.
-      paths:
+      any_file_in:
         - contracts/**
         - consensus/**
         - signer/**
         - db/migrations/**
         - .github/**
         - .coderabbit.yaml
-      ask_ai_reviewer:
+      ask_classifier:
         - Does this change who can move funds or sign transactions?
     require:
       checks: [unit, invariants, fuzz, mutation-on-diff]
@@ -104,11 +136,11 @@ profiles:
 
   user-facing:
     match:
-      paths:
+      any_file_in:
         - web/**
         - wallet/**
         - mobile/**
-      ask_ai_reviewer:
+      ask_classifier:
         - Does this change what a user sees or what they sign?
     require:
       checks: [unit, e2e-main-journeys]
@@ -139,9 +171,12 @@ profiles:
   docs:
     match:
       # every changed file matches
-      only_paths:
+      every_file_in:
         - docs/**
         - "**/*.md"
+    # Documentation is never worth a model's reading, so no question is asked
+    # about a pull request that is only documentation.
+    skip_classifier: true
     require:
       checks: [link-check]
       # No AI review: the cheapest PRs stay the cheapest.

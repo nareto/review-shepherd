@@ -1,6 +1,9 @@
 import profiles
 import pytest
 
+FUNDS = "Does this change who can move funds or sign transactions?"
+USERS = "Does this change what a user sees or what they sign?"
+
 
 @pytest.mark.parametrize(
     "pattern, path, expected",
@@ -32,7 +35,7 @@ def test_newcomer_wallet_ui_gets_both_profiles(config):
     )
 
     assert plan["matched"] == ["user-facing", "new-to-the-code"]
-    assert plan["label"] == "profile:user-facing"
+    assert plan["labels"] == ["profile:user-facing", "profile:new-to-the-code"]
     requirements = plan["requirements"]
     assert requirements["checks"] == ["unit", "e2e-main-journeys", "types", "lint"]
     assert requirements["approvals"] == {
@@ -57,7 +60,7 @@ def test_known_engineer_on_a_wallet_ui_change_keeps_the_qa_approval(config):
     }
 
 
-def test_ai_review_answers_only_add_profiles(config):
+def test_classifier_answers_only_add_profiles(config):
     without = profiles.compose(
         config, changed_files=["scripts/deploy.sh"], new_to_the_code=False
     )
@@ -65,23 +68,24 @@ def test_ai_review_answers_only_add_profiles(config):
         config,
         changed_files=["scripts/deploy.sh"],
         new_to_the_code=False,
-        ai_answers={"Does this change who can move funds or sign transactions?": True},
+        answers={FUNDS: True},
     )
 
     assert without["matched"] == ["standard"]
+    assert without["labels"] == ["profile:standard"]
     assert with_answer["matched"] == ["critical", "standard"]
-    assert with_answer["label"] == "profile:critical"
+    assert with_answer["labels"] == ["profile:critical", "profile:standard"]
     assert "unit" in with_answer["requirements"]["checks"]
     assert "lint" in with_answer["requirements"]["checks"]
     assert with_answer["requirements"]["approvals"]["protocol"]["count"] == 2
 
 
-def test_ai_review_answer_false_adds_nothing(config):
+def test_a_no_answer_adds_nothing(config):
     plan = profiles.compose(
         config,
         changed_files=["scripts/deploy.sh"],
         new_to_the_code=False,
-        ai_answers={"Does this change who can move funds or sign transactions?": False},
+        answers={FUNDS: False, USERS: False},
     )
 
     assert plan["matched"] == ["standard"]
@@ -95,6 +99,7 @@ def test_docs_only_pull_request_skips_the_ai_review(config):
     )
 
     assert plan["matched"] == ["docs"]
+    assert plan["labels"] == ["profile:docs"]
     assert plan["requirements"]["checks"] == ["link-check"]
     assert plan["requirements"]["ai_review"] is False
     assert plan["requirements"]["approvals"] == {}
@@ -108,7 +113,7 @@ def test_a_newcomers_docs_pull_request_still_needs_a_person(config):
     )
 
     assert plan["matched"] == ["new-to-the-code", "docs"]
-    assert plan["label"] == "profile:new-to-the-code"
+    assert plan["labels"] == ["profile:new-to-the-code", "profile:docs"]
     assert plan["requirements"]["ai_review"] is True
     assert plan["requirements"]["approvals"] == {
         "engineers": {"count": 1, "knows_the_code": True}
@@ -129,7 +134,7 @@ def test_standard_is_the_default(config):
     )
 
     assert plan["matched"] == ["standard"]
-    assert plan["label"] == "profile:standard"
+    assert plan["labels"] == ["profile:standard"]
     assert plan["requirements"]["ai_review"] is True
     assert plan["requirements"]["approvals"] == {}
 
@@ -146,7 +151,7 @@ def test_an_agents_pull_request_is_new_to_the_code(config):
 
 def test_github_config_is_critical(config):
     plan = profiles.compose(
-        config, changed_files=[".github/workflows/review-gate.yml"], new_to_the_code=False
+        config, changed_files=[".github/workflows/review-check.yml"], new_to_the_code=False
     )
 
     assert plan["matched"] == ["critical"]
@@ -162,7 +167,25 @@ def test_the_ai_reviewers_config_is_critical(config):
     assert plan["matched"] == ["critical"]
 
 
-def test_truncated_file_list_fails_closed_to_critical(config):
+def test_every_file_in_needs_every_file_to_match(config):
+    # One file that does not match means the profile does not match at all.
+    assert profiles.compose(
+        config, changed_files=["docs/setup.md"], new_to_the_code=False
+    )["matched"] == ["docs"]
+
+    assert profiles.compose(
+        config, changed_files=["docs/setup.md", "scripts/deploy.sh"], new_to_the_code=False
+    )["matched"] == ["standard"]
+
+
+def test_every_file_in_needs_a_file(config):
+    # No changed file at all matches nothing: `every` over nothing is not a match.
+    plan = profiles.compose(config, changed_files=[], new_to_the_code=False)
+
+    assert plan["matched"] == ["standard"]
+
+
+def test_a_truncated_file_list_matches_every_profile(config):
     plan = profiles.compose(
         config,
         changed_files=["docs/setup.md"],
@@ -170,9 +193,144 @@ def test_truncated_file_list_fails_closed_to_critical(config):
         files_truncated=True,
     )
 
-    assert plan["matched"] == ["critical"]
-    assert plan["label"] == "profile:critical"
+    assert plan["matched"] == [
+        "critical", "user-facing", "new-to-the-code", "standard", "docs"
+    ]
+    assert plan["labels"] == [
+        "profile:critical", "profile:user-facing", "profile:new-to-the-code",
+        "profile:standard", "profile:docs",
+    ]
+    assert plan["requirements"]["checks"] == [
+        "unit", "invariants", "fuzz", "mutation-on-diff", "e2e-main-journeys",
+        "types", "lint", "link-check",
+    ]
+    assert plan["requirements"]["approvals"] == {
+        "protocol": {"count": 2, "knows_the_code": False},
+        "frontend": {"count": 1, "knows_the_code": False},
+        "qa": {"count": 1, "knows_the_code": False},
+        "engineers": {"count": 1, "knows_the_code": True},
+    }
     assert plan["files_truncated"] is True
+
+
+def questions_for(config, changed_files, new_to_the_code=False, files_truncated=False):
+    return profiles.classifier_questions(
+        config,
+        changed_files=changed_files,
+        new_to_the_code=new_to_the_code,
+        files_truncated=files_truncated,
+    )
+
+
+def test_a_truncated_file_list_asks_no_questions(config):
+    # Every profile already matches, so nothing is left to ask.
+    assert questions_for(config, ["scripts/deploy.sh"], files_truncated=True) == []
+
+
+def test_no_questions_when_every_question_bearing_profile_matched(config):
+    changed = [".github/workflows/review-check.yml", "wallet/src/Send.tsx"]
+
+    assert profiles.matched_by_facts(
+        config, changed_files=changed, new_to_the_code=False
+    ) == ["critical", "user-facing"]
+    assert questions_for(config, changed) == []
+
+
+def test_only_the_unmatched_profiles_questions_are_asked(config):
+    assert questions_for(config, ["contracts/Vault.sol"]) == [USERS]
+
+
+def test_a_pull_request_with_no_fact_at_all_asks_every_question(config):
+    assert questions_for(config, ["scripts/deploy.sh"]) == [FUNDS, USERS]
+
+
+def test_a_question_asked_by_two_profiles_is_asked_once():
+    config = profiles.load(
+        """
+suites: {unit: make test}
+profiles:
+  a:
+    match: {any_file_in: [a/**], ask_classifier: ["Is this risky?"]}
+    require: {checks: [unit]}
+  b:
+    match: {any_file_in: [b/**], ask_classifier: ["Is this risky?"]}
+    require: {checks: [unit]}
+  standard:
+    match: {default: true}
+    require: {checks: [unit]}
+"""
+    )
+
+    assert questions_for(config, ["c/file.txt"]) == ["Is this risky?"]
+
+
+def test_a_matched_skip_classifier_profile_means_no_call(config):
+    # The docs profile says documentation is never worth a model's reading, and
+    # its match is `every_file_in`, so it can only switch off a docs-only PR.
+    assert config["profiles"]["docs"]["skip_classifier"] is True
+    assert questions_for(config, ["docs/setup.md"]) == []
+
+
+def test_a_skip_classifier_profile_that_did_not_match_asks_nothing(config):
+    # A mixed PR does not match `docs`, so its skip_classifier does not apply and
+    # the other profiles' questions are asked as usual.
+    assert questions_for(config, ["docs/setup.md", "scripts/deploy.sh"]) == [FUNDS, USERS]
+
+
+@pytest.mark.parametrize(
+    "match",
+    [
+        "{any_file_in: [docs/**]}",
+        '{every_file_in: [docs/**], ask_classifier: ["Is this documentation?"]}',
+        "{every_file_in: [docs/**], new_to_the_code: true}",
+    ],
+)
+def test_skip_classifier_needs_an_every_file_in_match_alone(match):
+    with pytest.raises(ValueError, match="skip the classifier"):
+        profiles.load(
+            f"""
+suites: {{unit: make test}}
+profiles:
+  a:
+    match: {match}
+    skip_classifier: true
+    require: {{checks: [unit]}}
+  standard:
+    match: {{default: true}}
+    require: {{checks: [unit]}}
+"""
+        )
+
+
+def test_skip_classifier_false_is_allowed_anywhere():
+    config = profiles.load(
+        """
+suites: {unit: make test}
+profiles:
+  a:
+    match: {any_file_in: [docs/**]}
+    skip_classifier: false
+    require: {checks: [unit]}
+  standard:
+    match: {default: true}
+    require: {checks: [unit]}
+"""
+    )
+
+    assert config["profiles"]["a"]["skip_classifier"] is False
+
+
+def test_skip_classifier_is_only_allowed_on_an_every_file_in_profile():
+    with pytest.raises(ValueError, match="unknown keys: skip_classifier"):
+        profiles.load(
+            """
+suites: {unit: make test}
+profiles:
+  standard:
+    match: {default: true}
+    require: {checks: [unit], skip_classifier: true}
+"""
+        )
 
 
 def test_off_switch_needs_a_person_on_every_profile(template_text):
@@ -200,7 +358,7 @@ def test_off_switch_does_not_lower_a_higher_count(template_text):
     assert plan["requirements"]["approvals"]["protocol"]["count"] == 2
 
 
-def test_mode_and_limits_have_defaults():
+def test_mode_limits_and_the_classifier_have_defaults():
     config = profiles.load(
         """
 suites: {unit: make test}
@@ -213,15 +371,27 @@ profiles:
 
     assert config["mode"] == "shadow"
     assert config["ai_reviewer"] == "coderabbit"
+    assert config["classifier"] == "jev"
+    assert config["classifier_threshold"] == 0.3
     assert config["history_months"] == 12
     assert config["max_ai_review_rounds"] == 3
     assert config["everyone_needs_a_person"] is False
 
 
-def test_the_template_picks_coderabbit(template_text):
+def test_the_template_picks_coderabbit_and_jev(template_text):
     config = profiles.load(template_text)
 
     assert config["ai_reviewer"] == "coderabbit"
+    assert config["classifier"] == "jev"
+    assert config["classifier_threshold"] == 0.3
+
+
+def test_the_classifier_can_be_claude(template_text):
+    config = profiles.load(
+        template_text.replace("classifier: jev", "classifier: claude")
+    )
+
+    assert config["classifier"] == "claude"
 
 
 def test_a_known_ai_reviewer_is_accepted(template_text):
@@ -230,6 +400,15 @@ def test_a_known_ai_reviewer_is_accepted(template_text):
     )
 
     assert config["ai_reviewer"] == "chief"
+
+
+def test_a_threshold_in_the_open_interval_is_accepted(template_text):
+    config = profiles.load(
+        template_text.replace("classifier_threshold: 0.3", "classifier_threshold: 0.7")
+    )
+
+    assert config["classifier_threshold"] == 0.7
+    assert isinstance(config["classifier_threshold"], float)
 
 
 @pytest.mark.parametrize("reviewer", ["reviewdog", "true", "none"])
@@ -247,13 +426,45 @@ profiles:
         )
 
 
+@pytest.mark.parametrize("classifier", ["gpt", "coderabbit", "true"])
+def test_an_unknown_classifier_is_rejected(classifier):
+    with pytest.raises(ValueError, match="classifier must be one of jev, claude"):
+        profiles.load(
+            f"""
+classifier: {classifier}
+suites: {{unit: make test}}
+profiles:
+  standard:
+    match: {{default: true}}
+    require: {{checks: [unit]}}
+"""
+        )
+
+
+@pytest.mark.parametrize(
+    "threshold", ["0", "1", "1.5", "-0.2", "0.0", "true", "'0.5'", "[0.5]"]
+)
+def test_a_threshold_outside_the_open_interval_is_rejected(threshold):
+    with pytest.raises(ValueError, match="classifier_threshold must be a number strictly"):
+        profiles.load(
+            f"""
+classifier_threshold: {threshold}
+suites: {{unit: make test}}
+profiles:
+  standard:
+    match: {{default: true}}
+    require: {{checks: [unit]}}
+"""
+        )
+
+
 @pytest.mark.parametrize(
     "text, message",
     [
         ("just a list\n", "the profiles file must be a YAML mapping"),
         ("mode: on\nsuites: {}\nprofiles: {}\n", "mode must be one of"),
         (
-            "suites: {unit: make}\nprofiles:\n  a:\n    match: {paths: [a/**]}\n"
+            "suites: {unit: make}\nprofiles:\n  a:\n    match: {any_file_in: [a/**]}\n"
             "    require: {checks: [unit]}\n",
             "exactly one profile needs",
         ),
@@ -268,7 +479,7 @@ profiles:
             "unknown keys",
         ),
         (
-            "suites: {unit: make}\nprofiles:\n  a:\n    match: {default: true, paths: [x]}\n"
+            "suites: {unit: make}\nprofiles:\n  a:\n    match: {default: true, any_file_in: [x]}\n"
             "    require: {checks: [unit]}\n",
             "is the default",
         ),
@@ -277,20 +488,19 @@ profiles:
             "  a:\n    match: {default: true}\n    require: {checks: [unit]}\n",
             "needs a fallback_team",
         ),
+        (
+            "suites: {unit: make}\nprofiles:\n  a:\n    match: {any_file_in: [a/**]}\n"
+            "    require: {checks: [unit]}\n  standard:\n    match: {default: true}\n"
+            "    require: {checks: [unit]}\n  b:\n    match: {globs: [b/**]}\n"
+            "    require: {checks: [unit]}\n",
+            "unknown keys: globs",
+        ),
     ],
 )
 def test_invalid_config_is_rejected(text, message):
     with pytest.raises(ValueError, match=message):
         profiles.load(text)
 
-
-PLAIN_CONFIG = """
-suites: {unit: make test}
-profiles:
-  standard:
-    match: {default: true}
-    require: {checks: [unit]}
-"""
 
 def test_bot_detection():
     assert profiles.is_bot("renovate[bot]")

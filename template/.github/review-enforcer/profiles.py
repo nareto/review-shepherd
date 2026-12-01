@@ -1,8 +1,11 @@
 """The review-profiles format, and how the profiles a pull request matches compose.
 
 Pure logic: no network, no files. `load` validates one YAML document.
-`compose` turns the facts about one pull request into one requirement set and
-one label. The gate reads the file from the base branch, never from the PR.
+`matched_by_facts` and `classifier_questions` decide, without any model, which
+profiles a pull request already matches and which questions the classifier has
+left to answer. `compose` turns the facts about one pull request into one
+requirement set and one label per matched profile. The enforcer reads the file
+from the base branch, never from the pull request.
 """
 from __future__ import annotations
 
@@ -18,9 +21,22 @@ CODERABBIT = "coderabbit"
 CHIEF = "chief"
 AI_REVIEWERS = (CODERABBIT, CHIEF)
 DEFAULT_AI_REVIEWER = CODERABBIT
+# Who answers the profiles' `ask_classifier` questions, which decide which
+# profiles match. A separate step, and a separate key, from the AI review.
+JEV = "jev"
+CLAUDE = "claude"
+CLASSIFIERS = (JEV, CLAUDE)
+DEFAULT_CLASSIFIER = JEV
+# A Jev answer counts as yes at or above this probability. TypeSafe's docs
+# suggest 0.7 for a yes and 0.3 for a no, and say to lower the threshold when
+# missing a true yes is expensive: here a yes only adds requirements, so
+# anything that is not a clear no counts as yes.
+DEFAULT_CLASSIFIER_THRESHOLD = 0.3
 TOP_LEVEL = {
     "mode",
     "ai_reviewer",
+    "classifier",
+    "classifier_threshold",
     "everyone_needs_a_person",
     "fallback_team",
     "history_months",
@@ -29,8 +45,8 @@ TOP_LEVEL = {
     "suites",
     "profiles",
 }
-PROFILE_KEYS = {"match", "require"}
-MATCH_KEYS = {"paths", "only_paths", "new_to_the_code", "ask_ai_reviewer", "default"}
+PROFILE_KEYS = {"match", "require", "skip_classifier"}
+MATCH_KEYS = {"any_file_in", "every_file_in", "new_to_the_code", "ask_classifier", "default"}
 REQUIRE_KEYS = {"checks", "ai_review", "approvals"}
 APPROVAL_KEYS = {"team", "count", "knows_the_code"}
 
@@ -49,6 +65,21 @@ def load(text):
     if ai_reviewer not in AI_REVIEWERS:
         raise ValueError(
             f"ai_reviewer must be one of {', '.join(AI_REVIEWERS)}, not {ai_reviewer!r}"
+        )
+    classifier = data.get("classifier", DEFAULT_CLASSIFIER)
+    if classifier not in CLASSIFIERS:
+        raise ValueError(
+            f"classifier must be one of {', '.join(CLASSIFIERS)}, not {classifier!r}"
+        )
+    threshold = data.get("classifier_threshold", DEFAULT_CLASSIFIER_THRESHOLD)
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not 0 < threshold < 1
+    ):
+        raise ValueError(
+            f"classifier_threshold must be a number strictly between 0 and 1, "
+            f"not {threshold!r}"
         )
 
     suites = data.get("suites")
@@ -80,6 +111,8 @@ def load(text):
     config = {
         "mode": mode,
         "ai_reviewer": ai_reviewer,
+        "classifier": classifier,
+        "classifier_threshold": float(threshold),
         "everyone_needs_a_person": everyone,
         "fallback_team": fallback_team,
         "history_months": _positive(data.get("history_months", 12), "history_months"),
@@ -97,11 +130,23 @@ def load(text):
         if not isinstance(raw, dict):
             raise ValueError(f"profile {name!r} must be a mapping")
         _only_keys(raw, PROFILE_KEYS, f"profile {name!r}")
-        match = _load_match(raw.get("match"), name)
+        raw_match = raw.get("match")
+        match = _load_match(raw_match, name)
         require = _load_require(raw.get("require"), suites, name)
+        skip_classifier = bool(raw.get("skip_classifier", False))
+        if skip_classifier and set(raw_match) != {"every_file_in"}:
+            raise ValueError(
+                f"profile {name!r} may skip the classifier only when its match is "
+                "`every_file_in` and nothing else; otherwise one file that does not "
+                "match would switch the questions off"
+            )
         if match["default"]:
             defaults.append(name)
-        config["profiles"][name] = {"match": match, "require": require}
+        config["profiles"][name] = {
+            "match": match,
+            "require": require,
+            "skip_classifier": skip_classifier,
+        }
 
     if len(defaults) != 1:
         raise ValueError(
@@ -120,16 +165,20 @@ def _load_match(raw, name):
     if is_default and len(raw) > 1:
         raise ValueError(f"profile {name!r} is the default, so its match takes nothing else")
     match = {
-        "paths": _strings(raw.get("paths", []), f"profile {name!r}'s paths"),
-        "only_paths": _strings(raw.get("only_paths", []), f"profile {name!r}'s only_paths"),
+        "any_file_in": _strings(
+            raw.get("any_file_in", []), f"profile {name!r}'s any_file_in"
+        ),
+        "every_file_in": _strings(
+            raw.get("every_file_in", []), f"profile {name!r}'s every_file_in"
+        ),
         "new_to_the_code": bool(raw.get("new_to_the_code", False)),
-        "ask_ai_reviewer": _strings(
-            raw.get("ask_ai_reviewer", []), f"profile {name!r}'s ask_ai_reviewer"
+        "ask_classifier": _strings(
+            raw.get("ask_classifier", []), f"profile {name!r}'s ask_classifier"
         ),
         "default": is_default,
     }
-    if not any((match["paths"], match["only_paths"], match["new_to_the_code"],
-                match["ask_ai_reviewer"], match["default"])):
+    if not any((match["any_file_in"], match["every_file_in"], match["new_to_the_code"],
+                match["ask_classifier"], match["default"])):
         raise ValueError(f"profile {name!r}'s match has no condition")
     return match
 
@@ -175,44 +224,84 @@ def _load_approvals(raw, name):
     return approvals
 
 
-def compose(config, *, changed_files, new_to_the_code, ai_answers=None,
+def matched_by_facts(config, *, changed_files, new_to_the_code, files_truncated=False):
+    """The profiles the facts about the pull request match, before any answer.
+
+    A truncated changed-file list matches every profile: the enforcer cannot see
+    the whole pull request, so it assumes the worst. The default profile is the
+    floor for a pull request that no fact about it matched.
+    """
+    order = config["profile_order"]
+    if files_truncated:
+        return list(order)
+    matched = [
+        name
+        for name in order
+        if name != config["default_profile"]
+        and _matches(config["profiles"][name]["match"], changed_files, new_to_the_code, {})
+    ]
+    return matched or [config["default_profile"]]
+
+
+def classifier_questions(config, *, changed_files, new_to_the_code,
+                         files_truncated=False):
+    """The `ask_classifier` questions the classifier has to answer, if it runs at all.
+
+    Rule 1: only a profile no fact about the pull request matched can still be
+    added, so its questions are the only ones worth asking. Rule 2: a matched
+    profile with `skip_classifier` says this kind of change is never worth a
+    model's reading, and no call is made. A truncated changed-file list matches
+    every profile, which leaves nothing to ask. The `plan` and `decide` commands
+    call this with the same facts, so both ask the same questions.
+    """
+    matched = matched_by_facts(
+        config,
+        changed_files=changed_files,
+        new_to_the_code=new_to_the_code,
+        files_truncated=files_truncated,
+    )
+    if any(config["profiles"][name]["skip_classifier"] for name in matched):
+        return []
+    questions = []
+    for name in config["profile_order"]:
+        if name in matched:
+            continue
+        for question in config["profiles"][name]["match"]["ask_classifier"]:
+            if question not in questions:
+                questions.append(question)
+    return questions
+
+
+def compose(config, *, changed_files, new_to_the_code, answers=None,
             files_truncated=False):
     """Which profiles the pull request matches, and what that requires.
 
     A profile matches when any of its conditions holds, so a PR gets the
-    requirements of every profile it matches. The label is the strictest match,
-    which is the first one in the file. The default profile applies only when no
-    condition about the PR itself matched. The AI review's answers can add
-    matches, never remove one.
+    requirements of every profile it matches, and one `profile:<name>` label
+    each. The order the profiles are written in decides nothing: the default
+    profile is the floor for a PR that no condition about it matched, and the
+    classifier's answers can add matches, never remove one. A truncated
+    changed-file list matches every profile.
     """
-    order = config["profile_order"]
-    default = config["default_profile"]
-    if files_truncated:
-        matched = [order[0]]
-    else:
-        facts = [
-            name
-            for name in order
-            if name != default
-            and _matches(config["profiles"][name]["match"], changed_files,
-                         new_to_the_code, {})
-        ]
-        chosen = set(facts)
-        for name in order:
-            if name != default and _matches(
+    facts = matched_by_facts(
+        config,
+        changed_files=changed_files,
+        new_to_the_code=new_to_the_code,
+        files_truncated=files_truncated,
+    )
+    chosen = set(facts)
+    if not files_truncated:
+        for name in config["profile_order"]:
+            if name != config["default_profile"] and _matches(
                 config["profiles"][name]["match"], changed_files,
-                new_to_the_code, ai_answers or {}
+                new_to_the_code, answers or {}
             ):
                 chosen.add(name)
-        if not facts:
-            # The default profile is the floor for a PR that no fact about it
-            # matched; an AI review answer alone does not replace that floor.
-            chosen.add(default)
-        matched = [name for name in order if name in chosen]
+    matched = [name for name in config["profile_order"] if name in chosen]
 
     return {
         "matched": matched,
-        "label": f"profile:{matched[0]}",
+        "labels": [f"profile:{name}" for name in matched],
         "requirements": merge_requirements(config, matched),
         "files_truncated": files_truncated,
     }
@@ -244,18 +333,18 @@ def merge_requirements(config, matched):
     return {"checks": checks, "ai_review": ai_review, "approvals": approvals}
 
 
-def _matches(match, changed_files, new_to_the_code, ai_answers):
-    if any(glob_match(pattern, path) for pattern in match["paths"]
+def _matches(match, changed_files, new_to_the_code, answers):
+    if any(glob_match(pattern, path) for pattern in match["any_file_in"]
            for path in changed_files):
         return True
-    if match["only_paths"] and changed_files and all(
-        any(glob_match(pattern, path) for pattern in match["only_paths"])
+    if match["every_file_in"] and changed_files and all(
+        any(glob_match(pattern, path) for pattern in match["every_file_in"])
         for path in changed_files
     ):
         return True
     if match["new_to_the_code"] and new_to_the_code:
         return True
-    return any(ai_answers.get(question) is True for question in match["ask_ai_reviewer"])
+    return any(answers.get(question) is True for question in match["ask_classifier"])
 
 
 def glob_match(pattern, path):

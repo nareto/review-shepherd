@@ -1,12 +1,15 @@
-"""The gate command line.
+"""The enforcer command line.
 
 `plan` reads the profiles from the checked-out base commit and tells the
-unprivileged workflow which AI review and which test suites the PR needs.
-`policy` runs from the default branch in the privileged workflow, reads the
-first workflow's output as data, and posts `review-gate/policy`.
+unprivileged workflow which profiles a pull request matches, which questions the
+classifier still has to answer, which AI review it needs and which test suites to
+run. `classify` asks those questions and writes the classifier's answers.
+`decide` runs from the default branch in the privileged workflow, reads the
+first workflow's artifacts as data, and posts `review-enforcer/decision`.
 
-Both are run as `python .github/review-gate/gate.py <command>`, so this
-directory is on `sys.path` and the modules next to it import as plain modules.
+All three are run as `python .github/review-enforcer/enforcer.py <command>`, so
+this directory is on `sys.path` and the modules next to it import as plain
+modules.
 """
 from __future__ import annotations
 
@@ -16,33 +19,50 @@ import os
 import sys
 from datetime import datetime, timedelta, timezone
 
+import classifier
 import evaluate
 import github
 import profiles
 
-MARKER = "<!-- review-gate:policy -->"
-STATE_MARKER = "<!-- review-gate:state"
-WORKFLOW_FILE = "review-gate.yml"
+MARKER = "<!-- review-enforcer:decision -->"
+STATE_MARKER = "<!-- review-enforcer:state"
+WORKFLOW_FILE = "review-check.yml"
 CONFIG_PATH = ".github/review-profiles.yml"
+CLASSIFIER_OUTPUT = "classifier.json"
 # The reviewer search checks this many team members for a history here: the
 # search API allows 30 requests a minute and each check is one.
 FAMILIAR_LOOKUPS = 6
+DESCRIPTION_LIMIT = 140
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
 
-    plan = commands.add_parser("plan", help="which profiles, suites and AI review a PR needs")
+    plan = commands.add_parser(
+        "plan", help="which profiles, questions, suites and AI review a PR needs"
+    )
     plan.add_argument("--config", default=CONFIG_PATH)
-    plan.add_argument("--answers", help="the AI review's answers, if the questions ran")
+    plan.add_argument("--answers", help="the classifier's answers, when it has run")
 
-    commands.add_parser("policy", help="decide, label, comment and post the status")
+    ask = commands.add_parser(
+        "classify", help="ask the classifier the profiles' questions"
+    )
+    ask.add_argument("--config", default=CONFIG_PATH)
+    ask.add_argument(
+        "--questions", required=True, help="the questions, as a JSON list"
+    )
+    ask.add_argument("--diff", help="the change, as `git diff base...head`")
+    ask.add_argument("--output", default=CLASSIFIER_OUTPUT)
+
+    commands.add_parser("decide", help="decide, label, comment and post the status")
 
     args = parser.parse_args(argv)
     if args.command == "plan":
         return cmd_plan(args)
-    return cmd_policy(args)
+    if args.command == "classify":
+        return cmd_classify(args)
+    return cmd_decide(args)
 
 
 # --- plan ------------------------------------------------------------------
@@ -56,17 +76,29 @@ def cmd_plan(args):
 
     pull_request = github.pull(client, repo, number)
     files, truncated = github.changed_files(client, repo, number)
-    answers = _answers(args.answers)
+    new_to_the_code = _new_to_the_code(client, repo, config, pull_request, files)
+    questions = profiles.classifier_questions(
+        config,
+        changed_files=files,
+        new_to_the_code=new_to_the_code,
+        files_truncated=truncated,
+    )
     plan = profiles.compose(
         config,
         changed_files=files,
-        new_to_the_code=_new_to_the_code(client, repo, config, pull_request, files),
-        ai_answers=answers,
+        new_to_the_code=new_to_the_code,
+        answers=_answers(args.answers),
         files_truncated=truncated,
     )
 
     requirements = plan["requirements"]
+    # One command, two jobs' worth of outputs: `match` reads the questions and
+    # which classifier and reviewer to use, `plan` reads the rest once the
+    # classifier's answers are in. Each job reads the keys it names.
     _output({
+        "questions": json.dumps(questions),
+        "classifier": config["classifier"],
+        "ai_reviewer": config["ai_reviewer"],
         "matrix": json.dumps({
             "include": [
                 {"suite": name, "command": config["suites"][name]}
@@ -75,23 +107,74 @@ def cmd_plan(args):
         }),
         "suites": json.dumps(requirements["checks"]),
         "ai_review": _bool(requirements["ai_review"]),
-        "ai_reviewer": config["ai_reviewer"],
     })
-    print(f"{plan['label']}: matched {', '.join(plan['matched'])}")
+    print(f"matched {', '.join(plan['matched'])}; {len(questions)} question(s) left")
     return 0
 
 
-# --- policy ----------------------------------------------------------------
+# --- classify --------------------------------------------------------------
 
 
-def cmd_policy(args):
+def cmd_classify(args):
+    config = profiles.load(_read(args.config))
+    if config["classifier"] != profiles.JEV:
+        print(
+            f"classifier is {config['classifier']}: this command asks Jev, and the "
+            "workflow asks Claude itself"
+        )
+        return 1
+    api_key = os.environ.get("TYPESAFE_API_KEY", "").strip()
+    if not api_key:
+        print("TYPESAFE_API_KEY is not set")
+        return 1
+
+    questions = _question_list(args.questions)
+    repo = os.environ["GITHUB_REPOSITORY"]
+    number = int(os.environ["PR_NUMBER"])
+    client = github.Client(os.environ["GITHUB_TOKEN"])
+    pull_request = github.pull(client, repo, number)
+    files, _ = github.changed_files(client, repo, number)
+    state = classifier.build_state(
+        title=pull_request.get("title"),
+        body=pull_request.get("body"),
+        changed_files=files,
+        diff=_read(args.diff) if args.diff else "",
+    )
+
+    try:
+        result = classifier.classify(
+            state=state,
+            questions=questions,
+            threshold=config["classifier_threshold"],
+            api_key=api_key,
+        )
+    except classifier.ClassifierError as error:
+        # No answers file: `decide` fails closed on the missing artifact.
+        print(f"classifier: {error}")
+        return 1
+
+    _write_json(args.output, result)
+    for question, answer in result["answers"].items():
+        print(f"{result['model']}: {answer} {question!r}")
+    if result["assumed_yes"]:
+        print(
+            "the pull request does not fit one request, so every question is a yes: "
+            "the profiles it could not rule out apply"
+        )
+    return 0
+
+
+# --- decide ----------------------------------------------------------------
+
+
+def cmd_decide(args):
     event = _read_json(os.environ["GITHUB_EVENT_PATH"])["workflow_run"]
     repo = event["repository"]["full_name"]
     org = repo.split("/")[0]
     head_sha = event["head_sha"]
     target_url = event.get("html_url")
     reader = github.Client(os.environ["GITHUB_TOKEN"])
-    writer = github.Client(os.environ["REVIEW_GATE_TOKEN"])
+    writer = github.Client(os.environ["REVIEW_ENFORCER_TOKEN"])
 
     head_repository = event.get("head_repository") or {}
     number = github.find_pull_number(
@@ -110,7 +193,7 @@ def cmd_policy(args):
 
     pull_request = github.pull(reader, repo, number)
     if pull_request.get("state") != "open":
-        print(f"{repo}#{number} is {pull_request.get('state')}; nothing to gate")
+        print(f"{repo}#{number} is {pull_request.get('state')}; nothing to enforce")
         return 0
     base_ref = pull_request["base"]["ref"]
     text = github.file_text(reader, repo, CONFIG_PATH, base_ref)
@@ -124,13 +207,27 @@ def cmd_policy(args):
         return 0
 
     files, truncated = github.changed_files(reader, repo, number)
-    ai_review, tests = _run_outputs(reader, repo, head_sha)
-    answers = ai_review.get("answers") if isinstance(ai_review, dict) else None
+    ai_review, tests, classified = _run_outputs(reader, repo, head_sha)
+    new_to_the_code = _new_to_the_code(reader, repo, config, pull_request, files)
+    # The questions are recomputed here, from the base branch, so an artifact
+    # that answers something else, or nothing at all, cannot be enough.
+    questions = profiles.classifier_questions(
+        config,
+        changed_files=files,
+        new_to_the_code=new_to_the_code,
+        files_truncated=truncated,
+    )
+    answers, unanswered = _classifier_answers(classified, questions)
+    if unanswered:
+        _fail(writer, repo, head_sha, "classifier: answers missing")
+        print(f"classifier: answers missing; {unanswered}")
+        return 0
+
     plan = profiles.compose(
         config,
         changed_files=files,
-        new_to_the_code=_new_to_the_code(reader, repo, config, pull_request, files),
-        ai_answers=answers if isinstance(answers, dict) else None,
+        new_to_the_code=new_to_the_code,
+        answers=answers,
         files_truncated=truncated,
     )
     requirements = plan["requirements"]
@@ -171,12 +268,12 @@ def cmd_policy(args):
         )
 
     # The comment is adopted only when the App wrote it: a person can comment the
-    # marker, and the gate cannot edit a comment it does not own. The login comes
-    # from the token action's `app-slug` output, not from the API: an installation
-    # token cannot read `/user`.
-    bot = os.environ.get("REVIEW_GATE_BOT", "").strip()
+    # marker, and the enforcer cannot edit a comment it does not own. The login
+    # comes from the token action's `app-slug` output, not from the API: an
+    # installation token cannot read `/user`.
+    bot = os.environ.get("REVIEW_ENFORCER_BOT", "").strip()
     if not bot:
-        _fail(writer, repo, head_sha, "REVIEW_GATE_BOT is not set")
+        _fail(writer, repo, head_sha, "REVIEW_ENFORCER_BOT is not set")
         return 0
     comment = github.find_comment(reader, repo, number, MARKER, bot)
     blocking_shas = _blocking_shas(comment)
@@ -186,7 +283,7 @@ def cmd_policy(args):
         blocking_shas = blocking_shas + [head_sha]
         result = decide(blocking_shas)
 
-    github.set_label(writer, repo, number, plan["label"])
+    github.set_labels(writer, repo, number, plan["labels"])
     github.upsert_comment(
         writer, repo, number, MARKER,
         _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas),
@@ -203,25 +300,49 @@ def cmd_policy(args):
 
     description = _describe(config, plan, result)
     github.commit_status(writer, repo, head_sha, result["state"], description, target_url)
-    print(f"{plan['label']} {result['state']}: {description}")
+    print(f"{', '.join(plan['labels'])} {result['state']}: {description}")
     return 0
 
 
 def _run_outputs(reader, repo, head_sha):
-    """The AI review and the test results of the last pull_request run for this commit."""
+    """The AI review, the test results and the classifier's output for this commit."""
     run = github.completed_run(reader, repo, WORKFLOW_FILE, head_sha, "pull_request")
     found = github.artifacts(reader, repo, run["id"]) if run else {}
     ai_review = github.artifact_json(reader, found.get("ai-review"))
     tests = github.artifact_json(reader, found.get("tests"))
+    classified = github.artifact_json(reader, found.get("classifier"))
     if not isinstance(tests, dict) or not all(
         isinstance(value, str) for value in tests.values()
     ):
         tests = None
-    return (ai_review if isinstance(ai_review, dict) else None), tests
+    return (
+        ai_review if isinstance(ai_review, dict) else None,
+        tests,
+        classified if isinstance(classified, dict) else None,
+    )
+
+
+def _classifier_answers(classified, questions):
+    """The classifier's answers to the questions that were needed, or why they are not there.
+
+    A question the artifact does not answer is not a no: the profiles it could
+    have matched cannot be ruled out, so `decide` fails closed on it.
+    """
+    if not questions:
+        return {}, None
+    answers = classified.get("answers") if isinstance(classified, dict) else None
+    if not isinstance(answers, dict):
+        return {}, "the classifier artifact is missing or holds no answers"
+    unanswered = [
+        question for question in questions if not isinstance(answers.get(question), bool)
+    ]
+    if unanswered:
+        return {}, "no answer for " + ", ".join(unanswered)
+    return {question: answers[question] for question in questions}, None
 
 
 def _ask_a_person(reader, writer, repo, config, plan, result, pull_request, files, teams):
-    """Request one reviewer who has worked on these paths, if the gate is waiting."""
+    """Request one reviewer who has worked on these paths, if the enforcer is waiting."""
     if result["failures"] or result["blocking"] or not result["pending"]:
         return
     short = [
@@ -284,17 +405,15 @@ def _new_to_the_code(client, repo, config, pull_request, files):
 
 def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas):
     requirements = plan["requirements"]
-    matched = ", ".join(f"`{name}`" for name in plan["matched"])
+    labels = ", ".join(f"`{label}`" for label in plan["labels"])
     lines = [
         MARKER,
-        f"## review gate: `{plan['label']}`",
-        "",
-        f"Matched: {matched}",
+        f"## review enforcer: {labels}",
         "",
     ]
     if config["mode"] == "shadow":
         lines += [
-            "**Shadow mode:** this gate blocks nothing yet. Below is what it would require.",
+            "**Shadow mode:** this enforcer blocks nothing yet. Below is what it would require.",
             "",
         ]
 
@@ -316,8 +435,8 @@ def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas):
     if plan["files_truncated"]:
         lines += [
             "",
-            f"- The changed file list was truncated, so this PR is treated as "
-            f"`{plan['matched'][0]}`.",
+            "- The changed file list was truncated, so the enforcer cannot see the "
+            "whole pull request: every profile applies.",
         ]
 
     findings = (ai_review or {}).get("findings") or []
@@ -334,7 +453,8 @@ def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas):
 
     lines += [
         "",
-        f"<sub>Evaluated `{head_sha}`. `review-gate/policy` is this gate's only status.</sub>",
+        f"<sub>Evaluated `{head_sha}`. `review-enforcer/decision` is this "
+        "enforcer's only status.</sub>",
         "",
         f"{STATE_MARKER} {json.dumps({'blocking_shas': blocking_shas})} -->",
     ]
@@ -342,6 +462,8 @@ def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas):
 
 
 def _describe(config, plan, result):
+    """The status description, which names every profile the PR matched."""
+    labels = ", ".join(plan["labels"])
     if config["mode"] == "shadow":
         wanted = []
         if result["blocking"]:
@@ -351,9 +473,9 @@ def _describe(config, plan, result):
             f"{approval['count']} from {team}"
             for team, approval in plan["requirements"]["approvals"].items()
         ]
-        return ("shadow: would require " + ", ".join(wanted))[:140]
+        return (f"shadow ({labels}): would require " + ", ".join(wanted))[:DESCRIPTION_LIMIT]
     if result["state"] == "success":
-        return f"{plan['label']}: all requirements met"
+        return f"all requirements met ({labels})"[:DESCRIPTION_LIMIT]
     return (result["failures"] or result["pending"] or result["reasons"] or ["blocked"])[0]
 
 
@@ -361,9 +483,9 @@ def _ai_review_cell(config, result):
     """The AI review's row in the comment: why it passed, or where it is stuck."""
     state = result["ai_review_state"]
     if state == "missing":
-        return "missing: the gate fails closed"
+        return "missing: the enforcer fails closed"
     if state == "invalid":
-        return "output not in the expected shape: the gate fails closed"
+        return "output not in the expected shape: the enforcer fails closed"
     if state == "waiting":
         return f"waiting for {_reviewer_name(config)}'s review of this commit"
     if state == "blocking":
@@ -419,6 +541,7 @@ def _cut_off(config):
 
 
 def _answers(path):
+    """The classifier's answers from its output file, or None when there are none."""
     if not path or not os.path.exists(path):
         return None
     try:
@@ -426,7 +549,25 @@ def _answers(path):
     except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     answers = payload.get("answers") if isinstance(payload, dict) else None
-    return answers if isinstance(answers, dict) else None
+    if not isinstance(answers, dict):
+        return None
+    return {
+        question: answer for question, answer in answers.items()
+        if isinstance(answer, bool)
+    }
+
+
+def _question_list(path):
+    """The questions the classifier has to answer, as the `match` job wrote them."""
+    try:
+        questions = _read_json(path)
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as error:
+        raise SystemExit(f"cannot read the questions from {path}: {error}")
+    if not isinstance(questions, list) or not all(
+        isinstance(question, str) for question in questions
+    ):
+        raise SystemExit(f"{path} is not a JSON list of questions")
+    return questions
 
 
 def _read(path):
@@ -436,6 +577,12 @@ def _read(path):
 
 def _read_json(path):
     return json.loads(_read(path))
+
+
+def _write_json(path, payload):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+        handle.write("\n")
 
 
 def _output(values):

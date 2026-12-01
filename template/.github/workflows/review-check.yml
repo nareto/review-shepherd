@@ -1,55 +1,58 @@
-# The review gate, unprivileged half.
+# The review enforcer, unprivileged half.
 #
-# This runs on every pull request with a read-only token and no App key. It runs
-# the profile's test suites and, when the profiles ask for one, an AI review. The
-# findings are CodeRabbit's own reviews, which the policy reads from GitHub, or,
-# with `ai_reviewer: chief`, `chief review` driving Claude Code here. In both
-# modes one Claude Code call answers the profiles' yes/no questions. It never
-# labels, promotes or posts a status: review-gate-policy.yml does that, from the
-# default branch, when this workflow finishes.
+# This runs on every pull request with a read-only token and no App key. It works
+# out which profiles the pull request matches, asks the classifier the questions
+# that are still open, runs the profiles' test suites and, when the profiles ask
+# for one, an AI review. The findings are CodeRabbit's own reviews, which the
+# decision workflow reads from GitHub, or, with `ai_reviewer: chief`, `chief
+# review` driving Claude Code here. It never labels, promotes or posts a status:
+# review-decide.yml does that, from the default branch, when this workflow
+# finishes.
 #
-# Copy to .github/workflows/review-gate.yml, with .github/review-gate/ and
+# Copy to .github/workflows/review-check.yml, with .github/review-enforcer/ and
 # .github/review-profiles.yml, and .coderabbit.yaml at the repository root for
 # the default AI reviewer.
-name: review-gate
+name: review-check
 
 on:
   pull_request:
     # `edited` is here for one edit in particular: changing the base branch. The
     # profiles come from the base branch and a commit status is per commit, so a
     # green status posted against one base would otherwise survive a retarget. It
-    # re-runs the whole pipeline because the policy reads only the newest run.
+    # re-runs the whole pipeline because the decision workflow reads only the
+    # newest run.
     types: [opened, synchronize, reopened, edited]
   pull_request_review:
     # CodeRabbit submits its review on this event, so this is what re-runs the
-    # gate once its verdict is in: the job below does nothing, and the policy
-    # workflow reads CodeRabbit's reviews for the head commit.
+    # enforcer once its verdict is in: the job below does nothing, and the
+    # decision workflow reads CodeRabbit's reviews for the head commit.
     types: [submitted, dismissed]
 
-# Nothing here writes to the repository, and nothing here holds a secret except
-# the model key, which only the AI review job gets.
+# Nothing here writes to the repository, and no job holds more than the one key
+# it needs: the classifier's key for the classifier, the model key for the AI
+# review.
 permissions:
   contents: read
 
 # A review event must not cancel a run for a new push, so the event is in the key.
 concurrency:
-  group: review-gate-${{ github.event.pull_request.number }}-${{ github.event_name }}
+  group: review-check-${{ github.event.pull_request.number }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
   # On a review event nothing in the pull request changed. This job exists so
-  # the run completes and the policy workflow runs on its completion; on a push
+  # the run completes and the decision workflow runs on its completion; on a push
   # it is skipped and the other jobs run.
   noop:
     if: github.event_name == 'pull_request_review'
     runs-on: ubuntu-24.04
     steps:
-      - run: echo "A review changed; the policy workflow decides what it means."
+      - run: echo "A review changed; the decision workflow decides what it means."
 
-  # The AI review's answers can add a profile, and a profile can require suites,
-  # so the AI review runs before the final plan. Deciding whether it is needed
-  # at all takes the same computation, without answers: that is this job.
-  classify:
+  # Which profiles the facts about the pull request already match, and so which
+  # questions the classifier still has to answer. No answers yet: the point of
+  # this job is to know whether a classifier call is needed at all.
+  match:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -57,46 +60,239 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      ai_review: ${{ steps.plan.outputs.ai_review }}
+      questions: ${{ steps.plan.outputs.questions }}
+      classifier: ${{ steps.plan.outputs.classifier }}
       ai_reviewer: ${{ steps.plan.outputs.ai_reviewer }}
     steps:
-      # The base commit, not the pull request: profiles and gate code come from
-      # the branch the pull request wants to merge into.
+      # The base commit, not the pull request: profiles and enforcer code come
+      # from the branch the pull request wants to merge into.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
-      - name: Install the gate's one dependency
+      - name: Install the enforcer's one dependency
         run: |
-          python3 -m venv "$RUNNER_TEMP/gate"
-          "$RUNNER_TEMP/gate/bin/pip" install --quiet pyyaml==6.0.4
+          python3 -m venv "$RUNNER_TEMP/enforcer"
+          "$RUNNER_TEMP/enforcer/bin/pip" install --quiet pyyaml==6.0.4
 
-      - name: Which profiles apply
+      - name: Which profiles apply, and what is left to ask
         id: plan
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          "$RUNNER_TEMP/gate/bin/python" .github/review-gate/gate.py plan
+          "$RUNNER_TEMP/enforcer/bin/python" .github/review-enforcer/enforcer.py plan
+
+  # The classifier answers the profiles' `ask_classifier` questions, and an
+  # answer can add a profile, which can require suites: so this runs before the
+  # final plan, and only when a question is left open. It is a separate job
+  # from the AI review and holds only its own key. Jev is the default and is one
+  # HTTP request from Python; `classifier: claude` runs Claude Code, as
+  # `.coderabbit.yaml` does for the AI review.
+  classifier:
+    needs: match
+    if: github.event_name == 'pull_request' && needs.match.outputs.questions != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The classifier reads the pull request, so this job holds the classifier's
+    # key and nothing else. It cannot write to GitHub at all: its output is an
+    # artifact, and the decision workflow reads that as data.
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      CLASSIFIER: ${{ needs.match.outputs.classifier }}
+      # The questions `match` left open, as a JSON list.
+      QUESTIONS: ${{ needs.match.outputs.questions }}
+    steps:
+      # The pull request's own code, with full history so the diff against the
+      # base branch resolves: this is what the classifier reads.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The enforcer, the profiles and the prompt come from the base branch, so a
+      # pull request cannot rewrite the questions it is asked.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .review-enforcer-base
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Write the questions
+        run: printf '%s' "$QUESTIONS" > questions.json
+
+      - name: The change, as one diff
+        if: env.CLASSIFIER == 'jev'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git diff "origin/$BASE_REF"...HEAD > diff.txt
+
+      - name: Install the enforcer's one dependency
+        if: env.CLASSIFIER == 'jev'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/enforcer"
+          "$RUNNER_TEMP/enforcer/bin/pip" install --quiet pyyaml==6.0.4
+
+      # Jev's per-request context is 64k tokens. A pull request that does not fit
+      # is not asked about: `classify` answers every question yes and records
+      # that, so the profiles it cannot rule out apply.
+      - name: Jev's answers
+        id: jev
+        if: env.CLASSIFIER == 'jev'
+        env:
+          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          "$RUNNER_TEMP/enforcer/bin/python" \
+            .review-enforcer-base/.github/review-enforcer/enforcer.py classify \
+            --config .review-enforcer-base/.github/review-profiles.yml \
+            --questions questions.json \
+            --diff diff.txt \
+            --output classifier.json
+
+      - name: Install Claude Code
+        if: env.CLASSIFIER == 'claude'
+        run: npm install -g @anthropic-ai/claude-code
+
+      # Claude Code's sandbox needs bubblewrap and socat on Linux. Ubuntu
+      # 24.04's AppArmor policy stops bubblewrap from creating user namespaces,
+      # so this adds the bwrap profile from Claude Code's sandboxing docs
+      # (https://code.claude.com/docs/en/sandboxing).
+      - name: Set up Claude Code's sandbox
+        if: env.CLASSIFIER == 'claude'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
+            sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+            sudo systemctl reload apparmor
+          fi
+
+      # The questions and the prompt come from the base branch, and the schema is
+      # built here because only the base branch knows the questions. The sandbox
+      # stays on: this reads untrusted pull request text with the key in the
+      # environment.
+      - name: Claude's answers
+        id: claude
+        if: env.CLASSIFIER == 'claude'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          jq -c '{type: "object", additionalProperties: false,
+                   required: .,
+                   properties: (map({(.): {type: "boolean"}}) | add)}' \
+            questions.json > answers-schema.json
+          {
+            cat .review-enforcer-base/.github/review-enforcer/questions-prompt.md
+            echo
+            echo "The questions, each answered true or false:"
+            echo
+            jq -r '.[] | "- \(.)"' questions.json
+          } > answers-prompt.md
+          claude -p - \
+            --model claude-sonnet-5-5 \
+            --permission-mode acceptEdits \
+            --settings '{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false}}' \
+            --output-format json \
+            --json-schema "$(cat answers-schema.json)" \
+            < answers-prompt.md > answers-output.json
+          # The answers are the `structured_output` field of the JSON result.
+          # Anything else is a failed run.
+          jq -e '.structured_output | type == "object" and all(.[]; type == "boolean")' \
+            answers-output.json > /dev/null || {
+            echo "::error::the questions run produced no usable structured output"
+            exit 1
+          }
+          jq -c '{answers: .structured_output, model: "claude-sonnet-5-5",
+                  assumed_yes: false}' answers-output.json > classifier.json
+          cat classifier.json
+
+      # No answers file means no artifact, and the decision workflow fails closed
+      # on that: it recomputes which questions were needed and finds no answers.
+      - name: Upload the answers
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: classifier
+          path: classifier.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  plan:
+    needs: [match, classifier]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      suites: ${{ steps.plan.outputs.suites }}
+      ai_review: ${{ steps.plan.outputs.ai_review }}
+      ai_reviewer: ${{ steps.plan.outputs.ai_reviewer }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Install the enforcer's one dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/enforcer"
+          "$RUNNER_TEMP/enforcer/bin/pip" install --quiet pyyaml==6.0.4
+
+      # A missing or unreadable artifact is no answers here, not a crash: the
+      # decision workflow is what fails closed on the questions it needed.
+      - name: The classifier's answers
+        if: needs.classifier.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: classifier
+          path: classified
+
+      - name: Which suites to run
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          "$RUNNER_TEMP/enforcer/bin/python" .github/review-enforcer/enforcer.py plan \
+            --answers classified/classifier.json
 
   ai-review:
-    needs: classify
-    if: github.event_name == 'pull_request' && needs.classify.outputs.ai_review == 'true'
+    needs: plan
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.plan.outputs.ai_review == 'true' &&
+      needs.plan.outputs.ai_reviewer == 'chief'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # The reviewer reads the pull request, so this job holds the model key and
     # nothing else. It cannot write to GitHub at all: its output is an artifact,
-    # and the privileged workflow reads that as data.
+    # and the decision workflow reads that as data. CodeRabbit needs no job here:
+    # it reviews the pull request itself and the decision workflow reads its
+    # reviews.
     permissions:
       contents: read
-    outputs:
-      answers: ${{ steps.output.outputs.answers }}
     env:
-      # Which AI reviews the change: CodeRabbit's reviews are read by the policy
-      # workflow, so only the questions run here; chief runs below.
-      AI_REVIEWER: ${{ needs.classify.outputs.ai_reviewer }}
       # `chief review`'s default findings path.
       FINDINGS: .chief/review/findings.yaml
       # chief publishes no release binaries, so it is compiled from source and
@@ -116,15 +312,6 @@ jobs:
           # The reviewer never needs a token; keep it out of .git/config.
           persist-credentials: false
 
-      # The questions prompt comes from the base branch, so a pull request
-      # cannot rewrite the reviewer's instructions.
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: .review-gate-base
-          fetch-depth: 1
-          persist-credentials: false
-
       - name: Install Claude Code
         run: npm install -g @anthropic-ai/claude-code
 
@@ -133,14 +320,13 @@ jobs:
       # bump pays for the compile.
       - name: Restore chief
         id: chief
-        if: env.AI_REVIEWER == 'chief'
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/chief
           key: chief-${{ runner.os }}-${{ env.CHIEF_REV }}
 
       - name: Install chief
-        if: env.AI_REVIEWER == 'chief' && steps.chief.outputs.cache-hit != 'true'
+        if: steps.chief.outputs.cache-hit != 'true'
         run: |
           cargo install --locked chief --git https://github.com/nareto/chief \
             --rev "$CHIEF_REV"
@@ -178,7 +364,6 @@ jobs:
       # which an API key does not have.
       - name: Review
         id: review
-        if: env.AI_REVIEWER == 'chief'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           BASE_REF: ${{ github.base_ref }}
@@ -191,12 +376,13 @@ jobs:
             --max-loop-iterations 5 \
             --respect-limits false
 
-      # chief's findings carry `why` where the gate reads `body`, and a missing
-      # findings file is a review that converged with nothing to report. A run
-      # that did not finish produces no findings.json, and nothing below uploads.
+      # chief's findings carry `why` where the enforcer reads `body`, and a
+      # missing findings file is a review that converged with nothing to report.
+      # A run that did not finish produces no findings.json, and nothing below
+      # uploads.
       - name: The findings
         id: findings
-        if: env.AI_REVIEWER == 'chief' && steps.review.outcome == 'success'
+        if: steps.review.outcome == 'success'
         run: |
           set -o pipefail
           if [ -s "$FINDINGS" ]; then
@@ -212,68 +398,14 @@ jobs:
           }
           cat findings.json
 
-      # Neither reviewer answers the profiles' yes/no questions, so they are
-      # answered by the Claude Code CLI in a second call, in both modes. The
-      # questions and the prompt come from the base branch, and the schema is
-      # built here because only the base branch knows the questions.
-      - name: The answers
-        id: questions
-        if: env.AI_REVIEWER == 'coderabbit' || steps.review.outcome == 'success'
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          yq -o=json '[.profiles[]? | (.match.ask_ai_reviewer // []) | .[]] | unique' \
-            .review-gate-base/.github/review-profiles.yml > questions.json
-          if [ "$(jq 'length' questions.json)" = "0" ]; then
-            echo '{}' > answers.json
-            exit 0
-          fi
-          jq -c '{type: "object", additionalProperties: false,
-                   required: .,
-                   properties: (map({(.): {type: "boolean"}}) | add)}' \
-            questions.json > answers-schema.json
-          {
-            cat .review-gate-base/.github/review-gate/questions-prompt.md
-            echo
-            echo "The questions, each answered true or false:"
-            echo
-            jq -r '.[] | "- \(.)"' questions.json
-          } > answers-prompt.md
-          claude -p - \
-            --model claude-sonnet-5-5 \
-            --permission-mode acceptEdits \
-            --settings '{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false}}' \
-            --output-format json \
-            --json-schema "$(cat answers-schema.json)" \
-            < answers-prompt.md > answers-output.json
-          # The answers are the `structured_output` field of the JSON result.
-          # Anything else is a failed run.
-          jq -e '.structured_output | type == "object" and all(.[]; type == "boolean")' \
-            answers-output.json > /dev/null || {
-            echo "::error::the questions run produced no usable structured output"
-            exit 1
-          }
-          jq -c '.structured_output' answers-output.json > answers.json
-
-      # The gate reads one JSON file: `findings` and `answers`. Both parts have
-      # to be there, so a review that half ran leaves the artifact missing, the
-      # policy fails closed on it, and the pull request waits for a person.
-      # CodeRabbit's findings are its own reviews, which the policy reads from
-      # GitHub, so this artifact carries the answers and an empty findings list.
+      # The enforcer reads one JSON file and `findings` is all of it: the
+      # profiles' questions belong to the classifier, not to the review.
       - name: The AI review
         id: output
-        if: >-
-          steps.questions.outcome == 'success' &&
-          (env.AI_REVIEWER == 'coderabbit' || steps.findings.outcome == 'success')
+        if: steps.findings.outcome == 'success'
         run: |
-          if [ "$AI_REVIEWER" = "coderabbit" ]; then
-            echo '[]' > findings.json
-          fi
-          jq -s '{findings: .[0], answers: .[1]}' findings.json answers.json \
-            > ai-review.json
+          jq -c '{findings: .}' findings.json > ai-review.json
           cat ai-review.json
-          echo "answers=$(jq -c '.answers' ai-review.json)" >> "$GITHUB_OUTPUT"
 
       - name: Upload the review
         if: steps.output.outcome == 'success'
@@ -282,44 +414,6 @@ jobs:
           name: ai-review
           path: ai-review.json
           retention-days: 30
-
-  plan:
-    needs: [classify, ai-review]
-    if: always() && github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-      suites: ${{ steps.plan.outputs.suites }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          persist-credentials: false
-
-      - name: Install the gate's one dependency
-        run: |
-          python3 -m venv "$RUNNER_TEMP/gate"
-          "$RUNNER_TEMP/gate/bin/pip" install --quiet pyyaml==6.0.4
-
-      # Empty or invalid JSON here is no answers, not a crash: the policy is
-      # what fails closed on a missing AI review.
-      - name: Write the AI review's answers
-        env:
-          ANSWERS: ${{ needs.ai-review.outputs.answers }}
-        run: printf '%s' "$ANSWERS" > ai-answers.json
-
-      - name: Which suites to run
-        id: plan
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          "$RUNNER_TEMP/gate/bin/python" .github/review-gate/gate.py plan --answers ai-answers.json
 
   tests:
     needs: plan
@@ -359,8 +453,8 @@ jobs:
           path: ${{ matrix.suite }}.txt
           retention-days: 30
 
-  # The only job whose name a ruleset could require, except that the gate posts a
-  # status instead: a skipped job reports success, a status does not lie.
+  # The only job whose name a ruleset could require, except that the enforcer
+  # posts a status instead: a skipped job reports success, a status does not lie.
   tests-done:
     needs: [plan, tests]
     if: always() && github.event_name == 'pull_request'
