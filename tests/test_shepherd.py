@@ -41,6 +41,18 @@ profiles:
       ai_review: true
 """
 
+AI_REVIEW_AND_APPROVAL = """
+mode: enforce
+ai_reviewer: coderabbit
+suites: {unit: make test-unit}
+profiles:
+  standard:
+    match: {default: true}
+    require:
+      ai_review: true
+      approvals: {team: engineers, count: 1}
+"""
+
 # `scripts/**` is not `contracts/**`, so the critical profile is only out because
 # of the question: the classifier has to answer it for the profile to apply.
 QUESTION_CONFIG = """
@@ -510,6 +522,15 @@ def a_coderabbit_review(state, commit="head"):
     }
 
 
+def a_change_request(login, commit="head", at="2026-11-01T01:00:00Z"):
+    return {
+        "user": {"login": login, "type": "User"},
+        "state": "CHANGES_REQUESTED",
+        "commit_id": commit,
+        "submitted_at": at,
+    }
+
+
 def a_zip(name, payload):
     """An artifact archive with one JSON file in it, the way GitHub serves one."""
     buffer = io.BytesIO()
@@ -521,7 +542,8 @@ def a_zip(name, payload):
 def a_decide_run(monkeypatch, tmp_path, *, commits, reviews, pull_requests,
                  bot="review-shepherd[bot]", config=APPROVAL_CONFIG, draft=False,
                  ai_review=None, classified=None, tests=None, comments=(),
-                 files=({"filename": "contracts/Vault.sol"},), labels=(), body=""):
+                 files=({"filename": "contracts/Vault.sol"},), labels=(), body="",
+                 engineers=("bob",)):
     """Run `shepherd.py decide` end to end: the reads and writes go to the fake API."""
     event = {
         "workflow_run": {
@@ -565,7 +587,7 @@ def a_decide_run(monkeypatch, tmp_path, *, commits, reviews, pull_requests,
         "/pulls/1/requested_reviewers": {"users": []},
         "/commits": commits,
         "/search/issues": {"total_count": 0},
-        "/orgs/o/teams/engineers/members": [{"login": "bob"}],
+        "/orgs/o/teams/engineers/members": [{"login": login} for login in engineers],
         "/issues/1/labels": [{"name": label} for label in labels],
         "/issues/1/comments": list(comments),
         "/actions/workflows/review-check.yml/runs": {
@@ -1157,3 +1179,208 @@ def test_coderabbit_instructions_fails_on_an_entry_over_the_limit(tmp_path, caps
         "coderabbit-instructions", "--config", str(too_long)
     ]) == 1
     assert "20000-character limit" in capsys.readouterr().out
+
+
+# --- the draft rules --------------------------------------------------------
+
+
+def test_a_ready_pull_request_goes_back_to_draft_until_the_ai_review_clears(
+    monkeypatch, tmp_path
+):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        ai_review={"findings": []},
+        draft=False,
+    )
+
+    assert code == 0
+    assert draft_changes(log) == ["draft"]
+    body = calls(log, "POST", "/issues/1/comments")[0]["payload"]["body"]
+    assert "- Moved back to draft: the AI review hasn't cleared this commit yet" in body
+
+
+def test_a_missing_chief_output_demotes_a_ready_pull_request(monkeypatch, tmp_path):
+    chief = AI_REVIEW_ONLY.replace("ai_reviewer: coderabbit", "ai_reviewer: chief")
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=chief,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        draft=False,
+    )
+
+    assert code == 0
+    status = calls(log, "POST", "/statuses/head")
+    assert status[0]["payload"]["state"] == "failure"
+    assert draft_changes(log) == ["draft"]
+
+
+def test_a_ready_pull_request_whose_ai_review_cleared_stays_ready(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_review("APPROVED")],
+        pull_requests=[{"number": 1}],
+        draft=False,
+    )
+
+    assert code == 0
+    assert draft_changes(log) == []
+
+
+def test_a_ready_pull_request_that_needs_no_ai_review_is_left_alone(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        commits=[{"sha": "one"}],
+        reviews=[an_approval("bob")],
+        pull_requests=[{"number": 1}],
+        draft=False,
+    )
+
+    assert code == 0
+    status = calls(log, "POST", "/statuses/head")
+    assert status[0]["payload"]["state"] == "success"
+    assert draft_changes(log) == []
+
+
+def test_a_persons_change_request_demotes_the_pull_request(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_review("APPROVED"), a_change_request("bob")],
+        pull_requests=[{"number": 1}],
+        draft=False,
+    )
+
+    assert code == 0
+    assert draft_changes(log) == ["draft"]
+    body = calls(log, "POST", "/issues/1/comments")[0]["payload"]["body"]
+    assert (
+        "- Moved back to draft: bob requested changes; push a new commit and it goes "
+        "through the AI review again" in body
+    )
+
+
+def test_a_new_commit_promotes_again_and_re_requests_the_person_who_asked(
+    monkeypatch, tmp_path
+):
+    # `ann` would be the pick by login, so choosing `bob` is the change request
+    # winning over a new reviewer.
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_AND_APPROVAL,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[
+            a_coderabbit_review("APPROVED"),
+            a_change_request("bob", commit="earlier"),
+        ],
+        pull_requests=[{"number": 1}],
+        draft=True,
+        engineers=("ann", "bob"),
+    )
+
+    assert code == 0
+    assert draft_changes(log) == ["ready"]
+    requested = calls(log, "POST", "/requested_reviewers")
+    assert len(requested) == 1
+    assert requested[0]["payload"] == {"reviewers": ["bob"]}
+    # The change request is on an older commit, so it no longer holds: the
+    # comment has no draft reason for it.
+    body = calls(log, "POST", "/issues/1/comments")[0]["payload"]["body"]
+    assert "requested changes" not in body
+
+
+def test_a_person_outside_the_asked_teams_is_not_re_requested(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_AND_APPROVAL,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[
+            a_coderabbit_review("APPROVED"),
+            a_change_request("bob", commit="earlier"),
+        ],
+        pull_requests=[{"number": 1}],
+        draft=True,
+        engineers=("ann",),
+    )
+
+    assert code == 0
+    requested = calls(log, "POST", "/requested_reviewers")
+    assert len(requested) == 1
+    assert requested[0]["payload"] == {"reviewers": ["ann"]}
+
+
+def test_a_person_requesting_changes_does_not_get_a_new_reviewer(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_AND_APPROVAL,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_review("APPROVED"), a_change_request("bob")],
+        pull_requests=[{"number": 1}],
+        draft=False,
+        engineers=("ann", "bob"),
+    )
+
+    assert code == 0
+    assert draft_changes(log) == ["draft"]
+    assert calls(log, "POST", "/requested_reviewers") == []
+
+
+def test_a_pull_request_waiting_for_the_ai_review_asks_nobody(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_AND_APPROVAL,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        draft=True,
+        engineers=("ann", "bob"),
+    )
+
+    assert code == 0
+    assert draft_changes(log) == []
+    assert calls(log, "POST", "/requested_reviewers") == []
+
+
+def test_shadow_mode_would_move_it_back_to_draft_but_does_not(monkeypatch, tmp_path):
+    shadow = AI_REVIEW_ONLY.replace("mode: enforce", "mode: shadow")
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=shadow,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        ai_review={"findings": []},
+        draft=False,
+    )
+
+    assert code == 0
+    assert draft_changes(log) == []
+    body = calls(log, "POST", "/issues/1/comments")[0]["payload"]["body"]
+    assert (
+        "- Would move back to draft: the AI review hasn't cleared this commit yet"
+        in body
+    )

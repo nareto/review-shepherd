@@ -462,3 +462,172 @@ def test_an_untrusted_verdict_matters_only_when_a_profile_asks_for_a_review():
 
     assert result["state"] == "success"
     assert result["ai_review_state"] == "not-required"
+
+
+# --- the draft rules --------------------------------------------------------
+
+
+def test_a_ready_pull_request_goes_back_to_draft_while_the_ai_review_is_missing():
+    result = outcome(requirement(ai_review=True), ai_reviewer="chief")
+
+    assert result["ai_review_state"] == "missing"
+    assert result["promote"] is False
+    assert result["demote"] is True
+    assert result["draft_reasons"] == ["the AI review hasn't cleared this commit yet"]
+
+
+def test_a_ready_pull_request_goes_back_to_draft_while_coderabbit_waits():
+    result = coderabbit_outcome()
+
+    assert result["ai_review_state"] == "waiting"
+    assert result["demote"] is True
+
+
+def test_a_ready_pull_request_goes_back_to_draft_when_the_review_is_invalid():
+    result = outcome(requirement(ai_review=True), ai_review={"findings": "nope"})
+
+    assert result["ai_review_state"] == "invalid"
+    assert result["demote"] is True
+
+
+def test_a_ready_pull_request_goes_back_to_draft_while_the_review_waits_for_tests():
+    result = outcome(
+        requirement(checks=["unit"], ai_review=True),
+        tests={"unit": "failure"},
+        ai_review_after_tests=True,
+    )
+
+    assert result["ai_review_state"] == "waiting-for-tests"
+    assert result["demote"] is True
+
+
+def test_a_ready_pull_request_goes_back_to_draft_when_the_verdict_is_untrusted():
+    result = outcome(
+        requirement(ai_review=True),
+        ai_reviewer="coderabbit",
+        reviews=[a_coderabbit("APPROVED")],
+        ai_review_untrusted=["a comment asks CodeRabbit for a review with `--with-config`"],
+    )
+
+    assert result["ai_review_state"] == "untrusted"
+    assert result["demote"] is True
+    assert result["draft_reasons"] == ["the AI review hasn't cleared this commit yet"]
+
+
+def test_a_clear_ai_review_leaves_a_ready_pull_request_alone():
+    result = coderabbit_outcome(a_coderabbit("APPROVED"))
+
+    assert result["ai_review_state"] == "clear"
+    assert result["demote"] is False
+    assert result["draft_reasons"] == []
+
+
+def test_a_pull_request_that_needs_no_ai_review_is_not_demoted():
+    result = outcome(requirement(checks=["unit"]), tests={"unit": "success"})
+
+    assert result["ai_review_state"] == "not-required"
+    assert result["demote"] is False
+    assert result["promote"] is True
+
+
+def test_a_persons_change_request_demotes_the_pull_request():
+    result = outcome(requirement(), reviews=[review("bob", state="CHANGES_REQUESTED")])
+
+    assert result["demote"] is True
+    assert result["promote"] is False
+    assert result["draft_reasons"] == [
+        "bob requested changes; push a new commit and it goes through the AI review again"
+    ]
+    # GitHub does not merge a draft, so the status itself is unchanged.
+    assert result["state"] == "success"
+
+
+def test_a_change_request_on_an_older_commit_no_longer_holds():
+    result = outcome(
+        requirement(),
+        reviews=[review("bob", state="CHANGES_REQUESTED", commit="earlier")],
+    )
+
+    assert result["promote"] is True
+    assert result["demote"] is False
+    assert result["draft_reasons"] == []
+
+
+def test_a_later_approval_cancels_a_change_request():
+    result = outcome(
+        requirement(),
+        reviews=[
+            review("bob", state="CHANGES_REQUESTED", at="2026-11-01T00:00:00Z"),
+            review("bob", at="2026-11-01T01:00:00Z"),
+        ],
+    )
+
+    assert result["promote"] is True
+    assert result["demote"] is False
+
+
+def test_the_author_and_bots_cannot_hold_the_draft():
+    author = outcome(requirement(), reviews=[review("alice", state="CHANGES_REQUESTED")])
+    bot = outcome(
+        requirement(),
+        reviews=[review("copilot[bot]", state="CHANGES_REQUESTED", kind="Bot")],
+    )
+
+    assert author["demote"] is False and author["promote"] is True
+    assert bot["demote"] is False and bot["promote"] is True
+
+
+def test_coderabbits_change_request_is_not_a_persons_change_request():
+    # With no profile asking for an AI review, CodeRabbit speaks as nobody.
+    result = outcome(requirement(), reviews=[a_coderabbit("CHANGES_REQUESTED")])
+
+    assert result["demote"] is False
+    assert result["draft_reasons"] == []
+
+
+def test_every_person_who_asked_for_changes_is_named():
+    result = outcome(
+        requirement(),
+        reviews=[
+            review("bob", state="CHANGES_REQUESTED"),
+            review("ann", state="CHANGES_REQUESTED"),
+        ],
+    )
+
+    assert result["draft_reasons"] == [
+        "ann, bob requested changes; push a new commit and it goes through the AI review again"
+    ]
+
+
+def test_a_person_holds_the_draft_even_after_the_round_cap():
+    result = outcome(
+        requirement(ai_review=True),
+        ai_review=ai_review_with("P1"),
+        reviews=[review("bob", state="CHANGES_REQUESTED")],
+        rounds=3,
+    )
+
+    assert result["ai_review_state"] == "blocking"
+    assert result["promote"] is False
+    assert result["demote"] is True
+
+
+def test_the_comment_names_both_draft_reasons():
+    result = coderabbit_outcome(review("bob", state="CHANGES_REQUESTED"))
+
+    assert result["draft_reasons"] == [
+        "the AI review hasn't cleared this commit yet",
+        "bob requested changes; push a new commit and it goes through the AI review again",
+    ]
+
+
+def test_shadow_mode_reports_the_draft_reasons_but_demotes_nothing():
+    result = outcome(
+        requirement(ai_review=True),
+        mode="shadow",
+        reviews=[review("bob", state="CHANGES_REQUESTED")],
+    )
+
+    assert result["promote"] is False
+    assert result["demote"] is False
+    assert len(result["draft_reasons"]) == 2

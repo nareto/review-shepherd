@@ -17,6 +17,8 @@ Every pull request goes through these stages. A stage runs only when the pull re
 5. **Human review, only if a profile needs one.** The draft is promoted, and the shepherd asks someone from the right team who has worked on those paths.
 6. **Merge.** When every requirement is met, it posts the one status your ruleset requires.
 
+A pull request is a draft until the shepherd clears it: a ready one goes back to draft while the AI review hasn't cleared its commit, or when someone requests changes.
+
 ## 🎯 Why
 
 Only the risky pull requests reach a person: a docs change needs a link check, a change to the signer needs two engineers. Nothing merges on a check that did not run. A pull request cannot loosen its own rules, because the profiles and the shepherd's code come from the base branch.

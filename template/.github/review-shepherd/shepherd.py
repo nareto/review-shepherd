@@ -391,7 +391,10 @@ def cmd_decide(args):
         github.set_draft(writer, pull_request["node_id"], draft=True)
 
     if config["mode"] == "enforce":
-        _ask_a_person(reader, writer, repo, config, plan, result, pull_request, files, teams)
+        _ask_a_person(
+            reader, writer, repo, config, plan, result, pull_request, files, teams,
+            _change_requests_before(reviews, pull_request["user"]["login"], head_sha),
+        )
 
     description = _describe(config, plan, result)
     github.commit_status(writer, repo, head_sha, result["state"], description, target_url)
@@ -467,9 +470,18 @@ def _should_trigger(config, requirements, tests, reviews, head_sha, triggered):
     return all((tests or {}).get(suite) == "success" for suite in requirements["checks"])
 
 
-def _ask_a_person(reader, writer, repo, config, plan, result, pull_request, files, teams):
-    """Request one reviewer who has worked on these paths, if the shepherd is waiting."""
-    if result["failures"] or result["blocking"] or not result["pending"]:
+def _ask_a_person(reader, writer, repo, config, plan, result, pull_request, files, teams,
+                  asked_again=()):
+    """Request one reviewer who has worked on these paths, if the shepherd is waiting.
+
+    Nothing is asked while the pull request stays a draft: people are asked once
+    the shepherd promotes it. `asked_again` are the people who asked for changes
+    on an earlier commit: the one still in a team the profiles ask is preferred
+    over anyone new.
+    """
+    if not result["promote"] or result["failures"] or result["blocking"]:
+        return
+    if not result["pending"]:
         return
     short = [
         team for team, wanted in plan["requirements"]["approvals"].items()
@@ -481,14 +493,21 @@ def _ask_a_person(reader, writer, repo, config, plan, result, pull_request, file
         return
 
     login = _pick_reviewer(
-        reader, repo, teams, short, files, config, pull_request["user"]["login"]
+        reader, repo, teams, short, files, config, pull_request["user"]["login"],
+        asked_again,
     )
     if login:
         github.request_reviewer(writer, repo, pull_request["number"], login)
 
 
-def _pick_reviewer(client, repo, teams, short, files, config, author):
-    """A team member who has committed to or reviewed these paths, least loaded first."""
+def _pick_reviewer(client, repo, teams, short, files, config, author, asked_again=()):
+    """A team member who has committed to or reviewed these paths, least loaded first.
+
+    Someone who asked for changes on an earlier commit comes first, so the
+    conversation continues with them instead of starting over with a new
+    reviewer; the familiarity search is skipped, because their history is not
+    the point.
+    """
     candidates = [
         login
         for login in sorted({login for team in short for login in teams[team] or ()})
@@ -497,10 +516,31 @@ def _pick_reviewer(client, repo, teams, short, files, config, author):
     if not candidates:
         return None
 
-    familiar = _who_knows_the_code(client, repo, candidates[:FAMILIAR_LOOKUPS], files, config)
-    pool = [login for login in candidates if login.lower() in familiar] or candidates
+    wanted_again = {login.lower() for login in asked_again}
+    preferred = [login for login in candidates if login.lower() in wanted_again]
+    if preferred:
+        pool = preferred
+    else:
+        familiar = _who_knows_the_code(
+            client, repo, candidates[:FAMILIAR_LOOKUPS], files, config
+        )
+        pool = [login for login in candidates if login.lower() in familiar] or candidates
     counts = github.open_review_counts(client, repo, pool)
     return min(pool, key=lambda login: (counts.get(login.lower(), 0), login))
+
+
+def _change_requests_before(reviews, author, head_sha):
+    """The people whose latest review asked for changes on an older commit.
+
+    Their change request no longer holds, so the new commit goes through the AI
+    review again; when the pull request is promoted, they are preferred over a
+    new reviewer.
+    """
+    return sorted(
+        login
+        for login, change in evaluate.change_requests(reviews, author).items()
+        if change.get("commit_id") != head_sha
+    )
 
 
 def _who_knows_the_code(client, repo, logins, files, config):
@@ -556,6 +596,14 @@ def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas,
         )
     if not (requirements["checks"] or requirements["approvals"]):
         lines.append("| Nothing | merges when the other checks pass |")
+
+    if result["draft_reasons"]:
+        verb = (
+            "Would move back to draft"
+            if config["mode"] == "shadow"
+            else "Moved back to draft"
+        )
+        lines += ["", *[f"- {verb}: {reason}" for reason in result["draft_reasons"]]]
 
     if result["reasons"]:
         lines += ["", *[f"- {reason}" for reason in result["reasons"]]]

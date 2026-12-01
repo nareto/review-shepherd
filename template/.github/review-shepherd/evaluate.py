@@ -34,13 +34,18 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
     missing. `ai_review` is the AI review job's JSON and is None when it is
     missing; `ai_reviewer` says where its findings come from, chief's output or
     CodeRabbit's reviews. `reviews` are the PR's reviews in API shape; only
-    approvals of `head_sha` count, and CodeRabbit's is not a person's.
+    approvals and change requests on `head_sha` count, and CodeRabbit's are never
+    a person's.
     `team_members` maps a team slug to its logins, or to None when the team
     could not be read. `knows_the_code` is the set of logins that committed to or
     reviewed the changed paths before, and an approval that asks for someone who
     knows the code counts only those. `ai_review_after_tests` says the AI review
     starts only once every required suite passed, and `ai_review_untrusted` why
     CodeRabbit's verdict for this commit cannot be counted.
+
+    The result also carries the draft rules: `promote` says a draft may become
+    ready, `demote` says a ready pull request belongs back in draft, and
+    `draft_reasons` names, in plain words, every rule that holds.
     """
     failures, pending, notes = [], [], []
 
@@ -85,6 +90,24 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
             who = " who knows the code" if wanted["knows_the_code"] else ""
             pending.append(f"approvals: {team} needs {wanted['count']}{who}, has {have}")
 
+    # The draft rules: a pull request is ready for people only once the shepherd
+    # has cleared the commit, and only while nobody has asked for changes. A
+    # person's change request on the head commit holds until a new commit or a
+    # later review; one on an older commit no longer does.
+    changes = change_requests(reviews, author)
+    asking = sorted(
+        login for login, change in changes.items() if change.get("commit_id") == head_sha
+    )
+    rounds_exhausted = bool(blocking) and rounds >= max_ai_review_rounds
+    draft_reasons = []
+    if requirements["ai_review"] and ai_state != "clear" and not rounds_exhausted:
+        draft_reasons.append("the AI review hasn't cleared this commit yet")
+    if asking:
+        draft_reasons.append(
+            f"{', '.join(asking)} requested changes; push a new commit and it goes "
+            "through the AI review again"
+        )
+
     if failures:
         state = "failure"
     elif blocking and rounds >= max_ai_review_rounds:
@@ -100,7 +123,6 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
     else:
         state = "success"
 
-    rounds_exhausted = bool(blocking) and rounds >= max_ai_review_rounds
     result = {
         "state": state,
         "evaluated": state,
@@ -112,9 +134,13 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
         # A draft goes to people once the AI review has nothing blocking to say,
         # and also when the round cap sends it there. A review that is missing or
         # still running is neither: promoting on it pings code owners about code
-        # the shepherd has not finished looking at.
-        "promote": ai_state in ("not-required", "clear") or rounds_exhausted,
-        "demote": bool(blocking) and not rounds_exhausted,
+        # the shepherd has not finished looking at. A change request from a person
+        # keeps it a draft until a new commit takes the request off this one.
+        "promote": (
+            ai_state in ("not-required", "clear") or rounds_exhausted
+        ) and not asking,
+        "demote": bool(draft_reasons),
+        "draft_reasons": draft_reasons,
         "approvals": approvals,
     }
     if mode == "shadow":
@@ -201,13 +227,11 @@ def _blocking_note(ai_reviewer, blocking):
     return "AI review: " + _count_by_severity(blocking) + " finding(s) should stop the merge"
 
 
-def _approvals(reviews, approvals, team_members, author, head_sha, knows_the_code):
-    """Approvals of the head commit per team.
+def _latest_reviews(reviews, author):
+    """The latest review per person, keyed by lowercased login.
 
-    Only the latest review per person counts, so a later "changes requested"
-    cancels an earlier approval. Bots and the author never count, which is what
-    keeps CodeRabbit's approval from standing in for a person's, and an approval
-    that asks for someone who knows the code counts only the people who do.
+    Bots and the author are left out: neither is a person whose verdict counts,
+    which is what keeps CodeRabbit's approval from standing in for one.
     """
     latest = {}
     for review in reviews:
@@ -220,10 +244,28 @@ def _approvals(reviews, approvals, team_members, author, head_sha, knows_the_cod
             previous.get("submitted_at") or ""
         ):
             latest[login] = review
+    return latest
 
+
+def change_requests(reviews, author):
+    """The people whose latest review asks for changes, with that review."""
+    return {
+        login: review
+        for login, review in _latest_reviews(reviews, author).items()
+        if review.get("state") == "CHANGES_REQUESTED"
+    }
+
+
+def _approvals(reviews, approvals, team_members, author, head_sha, knows_the_code):
+    """Approvals of the head commit per team.
+
+    Only the latest review per person counts, so a later "changes requested"
+    cancels an earlier approval. Bots and the author never count, and an approval
+    that asks for someone who knows the code counts only the people who do.
+    """
     approved = {
         login
-        for login, review in latest.items()
+        for login, review in _latest_reviews(reviews, author).items()
         if review.get("state") == "APPROVED" and review.get("commit_id") == head_sha
     }
 

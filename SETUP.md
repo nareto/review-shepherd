@@ -2,6 +2,12 @@
 
 Four steps. The shepherd starts in shadow mode: it labels and comments, and blocks nothing. How it works: [ARCHITECTURE.md](ARCHITECTURE.md). Coding agents: also read [For coding agents](#for-coding-agents).
 
+## For your team
+
+People only review pull requests that are not drafts. GitHub's pull request list hides drafts with `is:pr is:open draft:false`; share that filter.
+
+Agents open pull requests as drafts (`gh pr create --draft --template pull_request_template.md`). The shepherd moves any pull request back to draft while the AI review has not cleared its commit, or when someone requests changes, and promotes it once both no longer hold.
+
 ## 1. Write your profiles
 
 Copy `template/.github/review-profiles.yml` to `.github/review-profiles.yml`. Its header comments are the format reference.
