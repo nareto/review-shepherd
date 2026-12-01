@@ -2,7 +2,9 @@
 
 Take every pull request from draft to merge, and send only the ones where a bug is expensive to an engineer who knows that code.
 
-> **🤖 If you are a coding agent,** read [SETUP.md](SETUP.md) before anything else: the steps, what to ask your human, and what never to do. **If you are a human,** you can have your agent do the whole setup: see [Quick start](#-quick-start).
+**If you are a coding agent,** read [SETUP.md](SETUP.md) and follow it: the steps, what to ask your human, and what never to do.
+
+**If you are a human,** read the post [A shepherd for your agent PRs](https://renatobudinich.com/) first: it walks through the setup step by step. Then point your coding agent at this repository.
 
 ## 🚦 What it does
 
@@ -18,18 +20,6 @@ Every pull request goes through these stages. A stage runs only when the pull re
 ## 🎯 Why
 
 Only the risky pull requests reach a person: a docs change needs a link check, a change to the signer needs two engineers. Nothing merges on a check that did not run. A pull request cannot loosen its own rules, because the profiles and the shepherd's code come from the base branch.
-
-## 🚀 Quick start
-
-Point your coding agent at this repository, with yours checked out, and give it this:
-
-```
-Read https://github.com/nareto/review-shepherd/blob/main/SETUP.md, clone that repository for its
-template/ directory, and set up its review shepherd in this repository. Follow "For coding agents":
-ask me what it says to ask, leave mode: shadow, create no ruleset, and tell me what I still have to click.
-```
-
-Or follow [SETUP.md](SETUP.md) yourself. It starts in shadow mode: it labels and comments, and blocks nothing.
 
 ## 🧾 What you need
 
@@ -65,7 +55,7 @@ Nothing in `template/` runs here: the workflows are copied. The tests need no Gi
 - The why and the what: [Drowning in agent PRs? Build less, test more, review what that matters](https://renatobudinich.com/drowning-in-agent-prs-build-less-test-more-review-what-matters/).
 - The walkthrough this repository accompanies: [A shepherd for your agent PRs: review profiles on GitHub, step by step](https://renatobudinich.com/).
 
-<!-- TODO: replace the walkthrough link with the post URL once it is published. -->
+<!-- TODO: replace both links to the walkthrough (top and here) with the post URL once it is published. -->
 
 ## License
 
