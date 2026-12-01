@@ -187,12 +187,26 @@ def test_every_comment_is_read_not_only_the_recent_ones():
     assert comments[0]["id"] == 100
 
 
-def test_a_trigger_is_posted_as_an_issue_comment():
-    client = RecordingClient([])
+def test_a_label_the_pull_request_has_is_removed_and_added_again():
+    # GitHub emits no event for a label that is already there, and the event is
+    # what CodeRabbit reads as its opt-in.
+    client = RecordingClient([{"name": "bug"}, {"name": "ai-review"}])
 
-    github.post_comment(client, "o/r", 1, "@coderabbitai review --with-config")
+    github.relabel(client, "o/r", 1, "ai-review")
 
     assert client.calls == [
-        ("POST", "/repos/o/r/issues/1/comments",
-         {"body": "@coderabbitai review --with-config"})
+        ("GET", "/repos/o/r/issues/1/labels", {"per_page": 100, "page": 1}),
+        ("DELETE", "/repos/o/r/issues/1/labels/ai-review", None),
+        ("POST", "/repos/o/r/issues/1/labels", {"labels": ["ai-review"]}),
     ]
+
+
+def test_a_label_the_pull_request_does_not_have_is_only_added():
+    client = RecordingClient([{"name": "bug"}])
+
+    github.relabel(client, "o/r", 1, "ai-review")
+
+    assert [call[0] for call in client.calls] == ["GET", "POST"]
+    assert client.calls[-1] == (
+        "POST", "/repos/o/r/issues/1/labels", {"labels": ["ai-review"]}
+    )

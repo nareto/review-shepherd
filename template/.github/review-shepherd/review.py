@@ -2,31 +2,35 @@
 
 Pure functions: no network, no files. `context` builds the section both
 reviewers get from the profiles on the base branch, `render_prompt` fills the
-shepherd's review prompt with it for chief, and `coderabbit_trigger` writes the
-comment that starts one CodeRabbit review with it. `untrusted_reasons` is the
-distrust rule: CodeRabbit lets anyone who can comment ask for a review with
-settings of their own, and a review nobody can vouch for counts for nothing.
+shepherd's review prompt with it for chief, `path_instructions` writes the
+per-path instructions CodeRabbit reads from the repository's configuration, and
+`untrusted_reasons` is the distrust rule: CodeRabbit lets anyone who can comment
+ask for a review with settings of their own, and a review nobody can vouch for
+counts for nothing.
 """
 from __future__ import annotations
 
-import hashlib
-
 import yaml
 
-# CodeRabbit's per-review `path_instructions` entries allow 20,000 characters.
-# The shepherd stays well under it: the section is context, and a prompt that a
-# model has to wade through is a prompt that gets skimmed.
+# CodeRabbit's `path_instructions` entries allow 20,000 characters each.
+INSTRUCTIONS_LIMIT = 20_000
+# The context section is read inside a prompt: the shepherd stays well under
+# the limit, because a prompt a model has to wade through gets skimmed.
 CONTEXT_LIMIT = 15_000
-# The comment that starts a CodeRabbit review, and the two ways a person can
-# change what that review does.
-TRIGGER = "@coderabbitai review --with-config"
+# The two commands that run a CodeRabbit review, the flag that makes one use the
+# YAML block its comment carries, and the block a pull request description can
+# carry to override the repository's configuration. Any of them means the last
+# review may have run with settings nobody here approved.
 TRIGGER_COMMANDS = ("@coderabbitai review", "@coderabbitai full review")
-OVERRIDE = "@coderabbitai configuration override"
 WITH_CONFIG = "--with-config"
-# The trigger has to be posted by the decision workflow's own `GITHUB_TOKEN`:
-# CodeRabbit ignores commands from third-party Apps and acts on this author.
-# https://github.com/geolonia/pointsman/issues/220
-GITHUB_ACTIONS = "github-actions[bot]"
+OVERRIDE = "@coderabbitai configuration override"
+# What a `path_instructions` entry says before it names the profiles: CodeRabbit
+# gets context, not a checklist.
+INSTRUCTIONS_HEADER = (
+    "These review profiles cover this path. They are context for your review, "
+    "not a condition: what the code is about, what a bug here costs, and what "
+    "stops the merge."
+)
 
 
 def context(config, plan, *, answers=None, tests=None, suites_passed=None):
@@ -107,59 +111,54 @@ def placeholder(name):
     return "{{ " + name + " }}"
 
 
-def coderabbit_trigger(context):
-    """The comment that starts one CodeRabbit review with this context.
+def path_instructions(config):
+    """The `reviews.path_instructions` list for CodeRabbit, as YAML.
 
-    Its first line is the command and the fenced YAML block follows immediately.
-    `inheritance: true` is what makes CodeRabbit extend the repository's
-    `.coderabbit.yaml` instead of replacing it for that review: without it every
-    key the block omits, automatic approvals included, falls back to defaults.
+    One entry per glob that any profile lists under `any_file_in` or
+    `every_file_in`, in the order the globs first appear in the profiles file,
+    naming every profile that covers that path with what a bug there costs, what
+    stops the merge and which suites it requires. A label cannot carry the
+    context chief gets for one pull request, so this static, per-path half is
+    what CodeRabbit reads instead.
+
+    Deterministic: the same profiles always give the same text. Raises when an
+    entry is over CodeRabbit's limit, rather than let a file's instructions be
+    cut without anyone noticing.
     """
-    indented = "\n".join(
-        f"        {line}" if line else "" for line in context.splitlines()
-    )
-    body = (
-        f"{TRIGGER}\n"
-        "```yaml\n"
-        "inheritance: true\n"
-        "reviews:\n"
-        "  path_instructions:\n"
-        '    - path: "**"\n'
-        "      instructions: |-\n"
-        f"{indented}\n"
-        "```\n"
-    )
-    expected = {
-        "inheritance": True,
-        "reviews": {"path_instructions": [{"path": "**", "instructions": context}]},
-    }
-    if not context or _block(body) != expected:
-        raise ValueError("the CodeRabbit trigger does not read back as the context")
-    return body
+    globs = []
+    for name in config["profile_order"]:
+        for glob in _globs(config, name):
+            if glob not in globs:
+                globs.append(glob)
+
+    entries, oversized = [], []
+    for glob in globs:
+        covered = [name for name in config["profile_order"] if glob in _globs(config, name)]
+        instructions = _instructions(covered, config)
+        if len(instructions) > INSTRUCTIONS_LIMIT:
+            oversized.append(f"`{glob}` ({len(instructions)} characters)")
+        entries.append({"path": glob, "instructions": _Block(instructions)})
+    if oversized:
+        raise ValueError(
+            f"these path instructions are over CodeRabbit's {INSTRUCTIONS_LIMIT}-character "
+            "limit: " + ", ".join(oversized)
+        )
+    return yaml.dump(entries, Dumper=_Dumper, sort_keys=False, default_flow_style=False)
 
 
-def digest(body):
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()
-
-
-def untrusted_reasons(comments, *, own_body="", own_digests=(), description=""):
+def untrusted_reasons(comments, *, description=""):
     """Why CodeRabbit's verdict for this commit cannot be counted, if it cannot.
 
-    The shepherd's own trigger does not count against it: a comment is its own
-    when `GITHUB_TOKEN` wrote it (the only author it can have) and its body is
-    exactly a body the shepherd posted, for this commit or for an earlier one,
-    whose digest it recorded. Anything else that asks CodeRabbit for a review
-    with `--with-config`, and a configuration override block in the description,
-    mean the last review may have run with settings nobody here approved.
+    Anyone who can comment can ask CodeRabbit for a review with settings of
+    their own, and a trusted author can put a configuration override block in
+    the description: either way the last review may have run with settings
+    nobody here approved. The shepherd posts no comments, so no comment counts
+    as its own: the label it adds starts an ordinary review, with the
+    configuration committed on the default branch.
     """
-    own = {digest(own_body)} if own_body else set()
-    own |= {str(digest_) for digest_ in own_digests}
     reasons = []
     for comment in comments:
         body = comment.get("body") or ""
-        login = (comment.get("user") or {}).get("login") or ""
-        if login == GITHUB_ACTIONS and digest(body) in own:
-            continue
         if not _asks_with_config(body):
             continue
         where = f" ({comment['html_url']})" if comment.get("html_url") else ""
@@ -172,6 +171,29 @@ def untrusted_reasons(comments, *, own_body="", own_digests=(), description=""):
     return reasons
 
 
+def _globs(config, name):
+    """The globs one profile matches by path, in the order its match lists them."""
+    match = config["profiles"][name]["match"]
+    return match["any_file_in"] + match["every_file_in"]
+
+
+def _instructions(covered, config):
+    """What one path's instructions say: the profiles that cover it, one after another."""
+    lines = [INSTRUCTIONS_HEADER]
+    for name in covered:
+        profile = config["profiles"][name]
+        line = f"- {name}: {profile['description']}" if profile["description"] else f"- {name}"
+        lines.append(line)
+        if profile["bug_cost"]:
+            lines.append(f"  A bug here costs: {profile['bug_cost']}")
+        if profile["blocks_merge"]:
+            lines.append(f"  Stops the merge: {profile['blocks_merge']}")
+        checks = profile["require"]["checks"]
+        if checks:
+            lines.append(f"  Suites it requires: {', '.join(checks)}")
+    return "\n".join(lines)
+
+
 def _asks_with_config(body):
     """Does any line ask CodeRabbit for a review with settings of its own?"""
     for line in body.splitlines():
@@ -182,16 +204,25 @@ def _asks_with_config(body):
     return False
 
 
-def _block(body):
-    """The YAML block of a trigger comment, parsed back."""
-    start = body.find("```yaml\n")
-    end = body.rfind("\n```")
-    return yaml.safe_load(body[start + len("```yaml\n"):end])
-
-
 def _capped(text):
     """The context, cut at the limit with a line saying so."""
     if len(text) <= CONTEXT_LIMIT:
         return text
     note = f"\n… the context was cut here, at {CONTEXT_LIMIT} characters."
     return text[: CONTEXT_LIMIT - len(note)].rstrip() + note
+
+
+class _Block(str):
+    """A string YAML writes as a literal block, so the instructions stay readable."""
+
+
+class _Dumper(yaml.SafeDumper):
+    """The dumper `path_instructions` writes with: one representer more than safe."""
+
+
+_Dumper.add_representer(
+    _Block,
+    lambda dumper, value: dumper.represent_scalar(
+        "tag:yaml.org,2002:str", str(value), style="|"
+    ),
+)

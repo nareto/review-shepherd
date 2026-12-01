@@ -128,7 +128,7 @@ wheels = [
 ]
 
 [[package]]
-name = "review-profiles"
+name = "review-shepherd"
 version = "1.0.0"
 source = { virtual = "." }
 dependencies = [

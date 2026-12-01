@@ -3,9 +3,9 @@
 # `workflow_run` runs this file from the default branch, so a pull request cannot
 # change it, and this is the only place the App's key exists. It reads the
 # checked workflow's artifacts as data: it never checks out or runs pull request
-# code. With CodeRabbit as the AI reviewer it also posts the comment that asks
-# CodeRabbit for a review, as `github-actions[bot]`: CodeRabbit ignores commands
-# from third-party Apps, so the App's token cannot be the one that asks.
+# code. With CodeRabbit as the AI reviewer it also adds the `ai-review` label
+# once per head commit, which is what starts a review: the App holds
+# `issues: write` for its labels, so the write is attributed to the App.
 #
 # Copy to .github/workflows/review-decide.yml. The name in `workflows:` must
 # match the `name:` of review-check.yml.
@@ -47,14 +47,7 @@ jobs:
       contents: read
       actions: read
       pull-requests: read
-      # The CodeRabbit trigger is a PR comment, and a PR is an issue to the
-      # comments endpoint (`POST /repos/{owner}/{repo}/issues/{number}/comments`):
-      # GitHub's docs list `issues: write` for it. It is the narrowest grant that
-      # can create one. The shepherd posts it with this token rather than with
-      # the App's, because CodeRabbit acts on commands from
-      # `github-actions[bot]` and ignores third-party Apps
-      # (https://github.com/geolonia/pointsman/issues/220).
-      issues: write
+      issues: read
     steps:
       # The default branch. Never a ref from the event: the event's head is a
       # pull request's commit, and this job holds a key that writes.
@@ -88,10 +81,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/shepherd"
           "$RUNNER_TEMP/shepherd/bin/pip" install --quiet pyyaml==6.0.4
 
-      # GITHUB_TOKEN reads, posts the CodeRabbit trigger and reads every comment
-      # the distrust rule has to see; the App token is what the labels, the
-      # sticky comment, the review request, the draft state and the commit status
-      # are attributed to.
+      # GITHUB_TOKEN reads the pull request, its reviews and every comment the
+      # distrust rule has to see; the App token is what the labels, the sticky
+      # comment, the review request, the draft state and the commit status are
+      # attributed to.
       - name: Decide and enforce
         env:
           GITHUB_TOKEN: ${{ github.token }}

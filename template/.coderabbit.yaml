@@ -1,14 +1,22 @@
 # CodeRabbit's settings, for the shepherd's default AI reviewer.
 #
-# Copy to `.coderabbit.yaml` at the repository root. The shepherd asks CodeRabbit
-# for a review itself, once per head commit, with a comment that carries the
-# review context: so automatic reviews are off, and no review starts that the
-# shepherd did not ask for. A pull request stays a draft until the shepherd
-# promotes it, so drafts is what lets a review of an unreviewed draft happen.
+# Copy to `.coderabbit.yaml` at the repository root. Automatic reviews are off,
+# and the shepherd starts one itself by adding the `ai-review` label, once per
+# head commit: CodeRabbit acts only on commands from accounts that hold one of
+# its review seats, and a label is its documented opt-in, so the review that
+# runs is an ordinary one with the configuration committed on the default
+# branch. The label under `auto_review.labels` has to match AI_REVIEW_LABEL in
+# shepherd.py.
 #
 # Automatic approvals are what turns CodeRabbit into a verdict: it requests
 # changes while something blocks, and approves the commit it reviewed once
 # nothing does. The shepherd reads that approval, not CodeRabbit's check.
+#
+# `path_instructions` is generated from the review profiles: run
+#   python .github/review-shepherd/shepherd.py coderabbit-instructions
+# and paste its output here, indented by four spaces, whenever the profiles
+# change. One entry per glob, so every path CodeRabbit reads comes with the
+# profiles that cover it, what a bug there costs and what stops the merge.
 #
 # `.coderabbit.yaml` is in the `critical` profile, and the repository setting
 # "Configuration source" belongs on the default branch: by default CodeRabbit
@@ -16,8 +24,10 @@
 # and a pull request could loosen its own review.
 reviews:
   auto_review:
-    enabled: false                 # only the shepherd's comment starts a review
-    drafts: true                   # CodeRabbit skips draft PRs by default; the shepherd opens every PR as a draft
+    enabled: false            # only the shepherd's label starts a review
+    labels: ["ai-review"]     # the label the shepherd adds; keep it in sync with shepherd.py
+    auto_incremental_review: false  # a later push is not reviewed until the shepherd labels again
+    drafts: true              # CodeRabbit skips draft PRs by default; the shepherd opens every PR as a draft
   auto_approvals:
     enabled: true                  # request changes on blocking findings, approve the reviewed commit once fixed
     min_blocking_severity: major   # block on Major and Critical findings
@@ -28,3 +38,81 @@ reviews:
     # found". A per-review override cannot change risk limits. Merge risk needs
     # CodeRabbit's Essentials plan or above, the same as automatic approvals.
     max_merge_risk: critical
+  path_instructions:
+    - path: contracts/**
+      instructions: |-
+        These review profiles cover this path. They are context for your review, not a condition: what the code is about, what a bug here costs, and what stops the merge.
+        - critical: Who can move funds or sign transactions: contracts, consensus, the signer and migrations.
+          A bug here costs: Funds can be lost or stolen, and a signed transaction cannot be undone; a bug here reaches every user at once.
+          Stops the merge: Anything that changes who can move funds, what gets signed, or an invariant the chain relies on.
+          Suites it requires: unit, invariants, fuzz, mutation-on-diff
+    - path: consensus/**
+      instructions: |-
+        These review profiles cover this path. They are context for your review, not a condition: what the code is about, what a bug here costs, and what stops the merge.
+        - critical: Who can move funds or sign transactions: contracts, consensus, the signer and migrations.
+          A bug here costs: Funds can be lost or stolen, and a signed transaction cannot be undone; a bug here reaches every user at once.
+          Stops the merge: Anything that changes who can move funds, what gets signed, or an invariant the chain relies on.
+          Suites it requires: unit, invariants, fuzz, mutation-on-diff
+    - path: signer/**
+      instructions: |-
+        These review profiles cover this path. They are context for your review, not a condition: what the code is about, what a bug here costs, and what stops the merge.
+        - critical: Who can move funds or sign transactions: contracts, consensus, the signer and migrations.
+          A bug here costs: Funds can be lost or stolen, and a signed transaction cannot be undone; a bug here reaches every user at once.
+          Stops the merge: Anything that changes who can move funds, what gets signed, or an invariant the chain relies on.
+          Suites it requires: unit, invariants, fuzz, mutation-on-diff
+    - path: db/migrations/**
+      instructions: |-
+        These review profiles cover this path. They are context for your review, not a condition: what the code is about, what a bug here costs, and what stops the merge.
+        - critical: Who can move funds or sign transactions: contracts, consensus, the signer and migrations.
+          A bug here costs: Funds can be lost or stolen, and a signed transaction cannot be undone; a bug here reaches every user at once.
+          Stops the merge: Anything that changes who can move funds, what gets signed, or an invariant the chain relies on.
+          Suites it requires: unit, invariants, fuzz, mutation-on-diff
+    - path: .github/**
+      instructions: |-
+        These review profiles cover this path. They are context for your review, not a condition: what the code is about, what a bug here costs, and what stops the merge.
+        - critical: Who can move funds or sign transactions: contracts, consensus, the signer and migrations.
+          A bug here costs: Funds can be lost or stolen, and a signed transaction cannot be undone; a bug here reaches every user at once.
+          Stops the merge: Anything that changes who can move funds, what gets signed, or an invariant the chain relies on.
+          Suites it requires: unit, invariants, fuzz, mutation-on-diff
+    - path: .coderabbit.yaml
+      instructions: |-
+        These review profiles cover this path. They are context for your review, not a condition: what the code is about, what a bug here costs, and what stops the merge.
+        - critical: Who can move funds or sign transactions: contracts, consensus, the signer and migrations.
+          A bug here costs: Funds can be lost or stolen, and a signed transaction cannot be undone; a bug here reaches every user at once.
+          Stops the merge: Anything that changes who can move funds, what gets signed, or an invariant the chain relies on.
+          Suites it requires: unit, invariants, fuzz, mutation-on-diff
+    - path: web/**
+      instructions: |-
+        These review profiles cover this path. They are context for your review, not a condition: what the code is about, what a bug here costs, and what stops the merge.
+        - user-facing: What a user sees and what they sign: the web app, the wallet and the mobile app.
+          A bug here costs: A user approves the wrong transaction or trusts a wrong balance, and a release spreads that to everyone who updates.
+          Stops the merge: A wrong amount, recipient or network, or a signing prompt that does not match the transaction.
+          Suites it requires: unit, e2e-main-journeys
+    - path: wallet/**
+      instructions: |-
+        These review profiles cover this path. They are context for your review, not a condition: what the code is about, what a bug here costs, and what stops the merge.
+        - user-facing: What a user sees and what they sign: the web app, the wallet and the mobile app.
+          A bug here costs: A user approves the wrong transaction or trusts a wrong balance, and a release spreads that to everyone who updates.
+          Stops the merge: A wrong amount, recipient or network, or a signing prompt that does not match the transaction.
+          Suites it requires: unit, e2e-main-journeys
+    - path: mobile/**
+      instructions: |-
+        These review profiles cover this path. They are context for your review, not a condition: what the code is about, what a bug here costs, and what stops the merge.
+        - user-facing: What a user sees and what they sign: the web app, the wallet and the mobile app.
+          A bug here costs: A user approves the wrong transaction or trusts a wrong balance, and a release spreads that to everyone who updates.
+          Stops the merge: A wrong amount, recipient or network, or a signing prompt that does not match the transaction.
+          Suites it requires: unit, e2e-main-journeys
+    - path: docs/**
+      instructions: |-
+        These review profiles cover this path. They are context for your review, not a condition: what the code is about, what a bug here costs, and what stops the merge.
+        - docs: Documentation only: no code ships from this pull request.
+          A bug here costs: A reader follows a wrong instruction; nothing runs and nothing is lost.
+          Stops the merge: Instructions that do not match what the code does.
+          Suites it requires: link-check
+    - path: '**/*.md'
+      instructions: |-
+        These review profiles cover this path. They are context for your review, not a condition: what the code is about, what a bug here costs, and what stops the merge.
+        - docs: Documentation only: no code ships from this pull request.
+          A bug here costs: A reader follows a wrong instruction; nothing runs and nothing is lost.
+          Stops the merge: Instructions that do not match what the code does.
+          Suites it requires: link-check

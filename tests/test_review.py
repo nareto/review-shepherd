@@ -3,10 +3,12 @@ import pathlib
 import profiles
 import pytest
 import review
+import shepherd
 import yaml
 
 TEMPLATE = pathlib.Path(__file__).resolve().parent.parent / "template" / ".github"
 PROMPT = TEMPLATE / "review-shepherd" / "review-prompt.md"
+CODERABBIT = TEMPLATE.parent / ".coderabbit.yaml"
 FUNDS = "Does this change who can move funds or sign transactions?"
 
 
@@ -164,47 +166,105 @@ def test_a_prompt_without_a_placeholder_is_not_rendered():
         )
 
 
-def a_trigger(context="Profiles this pull request matches:\n- critical: funds."):
-    return review.coderabbit_trigger(context)
+def instructions(config):
+    return yaml.safe_load(review.path_instructions(config))
 
 
-def test_the_trigger_starts_with_the_command(config):
-    body = a_trigger()
-
-    assert body.splitlines()[0] == "@coderabbitai review --with-config"
-    assert body.splitlines()[1] == "```yaml"
+def entries(config):
+    """The path instructions, by glob, parsed back from the YAML the command prints."""
+    return {entry["path"]: entry["instructions"] for entry in instructions(config)}
 
 
-def test_the_trigger_inherits_the_repository_configuration(config):
-    body = a_trigger()
-
-    assert "inheritance: true" in body
-    assert 'path: "**"' in body
-
-
-def test_the_trigger_carries_the_whole_context():
-    context = a_context(
-        profiles.load((TEMPLATE / "review-profiles.yml").read_text(encoding="utf-8")),
-        tests={"unit": "success"},
-    )
-
-    body = review.coderabbit_trigger(context)
-
-    block = body.split("```yaml\n", 1)[1].rsplit("\n```", 1)[0]
-    parsed = yaml.safe_load(block)
-    assert parsed["inheritance"] is True
-    assert parsed["reviews"]["path_instructions"] == [
-        {"path": "**", "instructions": context}
+def test_the_instructions_are_one_entry_per_glob_in_the_order_the_file_lists_them(config):
+    assert list(entries(config)) == [
+        "contracts/**", "consensus/**", "signer/**", "db/migrations/**",
+        ".github/**", ".coderabbit.yaml", "web/**", "wallet/**", "mobile/**",
+        "docs/**", "**/*.md",
     ]
 
 
-def test_an_empty_context_is_not_a_trigger():
-    with pytest.raises(ValueError, match="does not read back"):
-        review.coderabbit_trigger("")
+def test_an_entry_says_which_profile_covers_the_path_and_what_it_costs(config):
+    text = entries(config)["contracts/**"]
+
+    assert "- critical: Who can move funds or sign transactions:" in text
+    assert "A bug here costs: Funds can be lost or stolen" in text
+    assert "Stops the merge: Anything that changes who can move funds" in text
+    assert "Suites it requires: unit, invariants, fuzz, mutation-on-diff" in text
+    # Only the profiles that list this glob.
+    assert "user-facing" not in text
 
 
-def a_comment(body, login="mallory", url=None):
-    comment = {"user": {"login": login}, "body": body}
+def test_a_glob_two_profiles_list_carries_both():
+    config = profiles.load(
+        """
+suites: {unit: make test}
+profiles:
+  critical:
+    description: Money.
+    match: {any_file_in: ["*.md"]}
+    require: {checks: [unit]}
+  docs:
+    description: Docs.
+    match: {every_file_in: ["*.md"]}
+    require: {}
+  standard:
+    match: {default: true}
+    require: {checks: [unit]}
+"""
+    )
+
+    (entry,) = instructions(config)
+
+    assert entry["path"] == "*.md"
+    assert "- critical: Money." in entry["instructions"]
+    assert "Suites it requires: unit" in entry["instructions"]
+    assert "- docs: Docs." in entry["instructions"]
+
+
+def test_a_profile_without_a_glob_writes_no_entry():
+    config = profiles.load(
+        """
+suites: {unit: make test}
+profiles:
+  standard:
+    match: {default: true}
+    require: {checks: [unit]}
+"""
+    )
+
+    assert instructions(config) == []
+
+
+def test_the_instructions_are_deterministic(config):
+    assert review.path_instructions(config) == review.path_instructions(config)
+
+
+def test_an_entry_over_coderabbits_limit_is_an_error(template_text):
+    long = template_text.replace(
+        'description: "Who can move funds',
+        'description: "' + "x" * review.INSTRUCTIONS_LIMIT + ' Who can move funds',
+    )
+
+    with pytest.raises(ValueError, match="over CodeRabbit's 20000-character limit"):
+        review.path_instructions(profiles.load(long))
+
+
+def test_the_template_coderabbit_config_carries_the_generated_instructions(config):
+    settings = yaml.safe_load(CODERABBIT.read_text(encoding="utf-8"))
+
+    assert settings["reviews"]["path_instructions"] == instructions(config)
+
+
+def test_the_label_the_shepherd_adds_is_the_one_the_template_turns_on(config):
+    settings = yaml.safe_load(CODERABBIT.read_text(encoding="utf-8"))
+
+    assert settings["reviews"]["auto_review"]["labels"] == [shepherd.AI_REVIEW_LABEL]
+
+
+def a_comment(body, url=None):
+    # The author is in the shape, and the rule no longer reads it: any comment
+    # that asks for a CodeRabbit review with settings of its own counts.
+    comment = {"user": {"login": "mallory"}, "body": body}
     if url:
         comment["html_url"] = url
     return comment
@@ -213,64 +273,24 @@ def a_comment(body, login="mallory", url=None):
 def test_a_foreign_command_with_a_config_is_untrusted():
     foreign = a_comment("@coderabbitai review --with-config\n```yaml\nx: 1\n```", url="u")
 
-    reasons = review.untrusted_reasons(
-        [foreign], own_body=a_trigger(), own_digests=[], description=""
-    )
-
-    assert reasons == ["a comment (u) asks CodeRabbit for a review with `--with-config`"]
+    assert review.untrusted_reasons([foreign]) == [
+        "a comment (u) asks CodeRabbit for a review with `--with-config`"
+    ]
 
 
 def test_a_foreign_full_review_with_a_config_is_untrusted():
     foreign = a_comment("@coderabbitai full review --with-config")
 
-    assert review.untrusted_reasons([foreign], own_body=a_trigger())
+    assert review.untrusted_reasons([foreign])
 
 
 def test_a_review_command_without_the_flag_is_not_untrusted():
-    assert review.untrusted_reasons(
-        [a_comment("@coderabbitai review")], own_body=a_trigger()
-    ) == []
-
-
-def test_the_shepherd_own_trigger_is_not_untrusted():
-    body = a_trigger()
-
-    assert review.untrusted_reasons(
-        [a_comment(body, login="github-actions[bot]")], own_body=body
-    ) == []
-
-
-def test_an_earlier_trigger_of_the_shepherd_is_not_untrusted():
-    earlier = a_trigger("an earlier, smaller context")
-
-    assert review.untrusted_reasons(
-        [a_comment(earlier, login="github-actions[bot]")],
-        own_body=a_trigger(),
-        own_digests=[review.digest(earlier)],
-    ) == []
-
-
-def test_the_github_actions_bot_with_another_body_is_untrusted():
-    other = a_trigger("someone else's instructions")
-
-    assert review.untrusted_reasons(
-        [a_comment(other, login="github-actions[bot]")],
-        own_body=a_trigger(),
-        own_digests=[],
-    )
-
-
-def test_the_shepherd_own_body_from_another_account_is_untrusted():
-    # The rule is the author AND the body: a person pasting the shepherd's own
-    # comment still asked CodeRabbit for a review.
-    body = a_trigger()
-
-    assert review.untrusted_reasons([a_comment(body, login="mallory")], own_body=body)
+    assert review.untrusted_reasons([a_comment("@coderabbitai review")]) == []
 
 
 def test_a_configuration_override_in_the_description_is_untrusted():
     reasons = review.untrusted_reasons(
-        [], own_body=a_trigger(), description="hello\n@coderabbitai configuration override\nx"
+        [], description="hello\n@coderabbitai configuration override\nx"
     )
 
     assert reasons == [
@@ -280,8 +300,5 @@ def test_a_configuration_override_in_the_description_is_untrusted():
 
 def test_a_clean_pull_request_is_trusted():
     assert review.untrusted_reasons(
-        [a_comment("looks good to me")],
-        own_body=a_trigger(),
-        own_digests=[],
-        description="why",
+        [a_comment("looks good to me")], description="why"
     ) == []

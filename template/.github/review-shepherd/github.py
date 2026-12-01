@@ -301,9 +301,19 @@ def issue_comments(client, repo, number):
     return paginate(client, f"/repos/{repo}/issues/{number}/comments")
 
 
-def post_comment(client, repo, number, body):
-    """Post one PR comment as whoever `client` is, and never edit it later."""
-    return client.post(f"/repos/{repo}/issues/{number}/comments", payload={"body": body})
+def relabel(client, repo, number, label):
+    """Add a label again, so its `labeled` event fires for this commit.
+
+    GitHub emits no event for a label that is already there, so the label is
+    removed first when the PR has it and added straight after. CodeRabbit reads
+    that event as its opt-in and reviews the head commit.
+    """
+    if label in labels(client, repo, number):
+        client.delete(
+            f"/repos/{repo}/issues/{number}/labels/"
+            + urllib.parse.quote(label, safe="")
+        )
+    client.post(f"/repos/{repo}/issues/{number}/labels", payload={"labels": [label]})
 
 
 def requested_reviewers(client, repo, number):

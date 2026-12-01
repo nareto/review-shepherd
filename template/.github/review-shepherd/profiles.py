@@ -1,4 +1,4 @@
-"""The review-profiles format, and how the profiles a pull request matches compose.
+"""The review profiles format, and how the profiles a pull request matches compose.
 
 Pure logic: no network, no files. `load` validates one YAML document.
 `matched_by_facts` and `classifier_questions` decide, without any model, which

@@ -35,9 +35,12 @@
 #                 it can be undone.
 #   blocks_merge  what the AI review should treat as stopping the merge here.
 # The classifier gets the description of the profile each question comes from;
-# the AI review gets all three for every profile that matched. Keep them short
-# and concrete: they are sent with every review, and a reviewer wading through
-# prose skims it.
+# the AI review gets all three for every profile that matched. Every glob under
+# `any_file_in` or `every_file_in` also carries them, with the profile's name and
+# suite names, to CodeRabbit, as the `path_instructions` in `.coderabbit.yaml`:
+# `shepherd.py coderabbit-instructions` prints that list, and it has to be
+# pasted back when these profiles change. Keep them short and concrete: they are
+# sent with every review, and a reviewer wading through prose skims it.
 #
 # require: the union of the profiles that matched.
 #   checks        suite names from `suites`.

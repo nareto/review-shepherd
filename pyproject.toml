@@ -1,7 +1,7 @@
 [project]
-name = "review-profiles"
+name = "review-shepherd"
 version = "1.0.0"
-description = "Review profiles for GitHub pull requests: a review shepherd that labels a PR, runs its profile's checks, and posts one required status."
+description = "A review shepherd for GitHub pull requests: it labels every pull request with the review profiles it matches, runs the checks those profiles require, and posts the one status a ruleset can enforce."
 requires-python = ">=3.12"
 dependencies = ["pyyaml>=6.0,<7"]
 

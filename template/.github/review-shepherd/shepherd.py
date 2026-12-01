@@ -5,10 +5,11 @@ unprivileged workflow which profiles a pull request matches, which questions the
 classifier still has to answer, which AI review it needs, the context that
 review gets and which test suites to run. `classify` asks those questions and
 writes the classifier's answers. `review-prompt` fills the review prompt from
-the base branch with that context. `decide` runs from the default branch in the
-privileged workflow, reads the first workflow's artifacts as data, asks
-CodeRabbit for a review when the profiles want one, and posts
-`review-shepherd/decision`.
+the base branch with that context. `coderabbit-instructions` prints the
+per-path instructions CodeRabbit reads, generated from the profiles. `decide`
+runs from the default branch in the privileged workflow, reads the first
+workflow's artifacts as data, starts a CodeRabbit review with a label when the
+profiles want one, and posts `review-shepherd/decision`.
 
 All of them are run as `python .github/review-shepherd/shepherd.py <command>`, so
 this directory is on `sys.path` and the modules next to it import as plain
@@ -35,6 +36,10 @@ WORKFLOW_FILE = "review-check.yml"
 CONFIG_PATH = ".github/review-profiles.yml"
 REVIEW_PROMPT = ".github/review-shepherd/review-prompt.md"
 CLASSIFIER_OUTPUT = "classifier.json"
+# The label whose addition starts a CodeRabbit review, once per head commit.
+# `.coderabbit.yaml` lists it under `auto_review.labels`: the two have to match,
+# or no review starts and the pull request waits for one nobody asked for.
+AI_REVIEW_LABEL = "ai-review"
 # The reviewer search checks this many team members for a history here: the
 # search API allows 30 requests a minute and each check is one.
 FAMILIAR_LOOKUPS = 6
@@ -73,6 +78,12 @@ def main(argv=None):
     render.add_argument("--findings", default=".chief/review/findings.yaml")
     render.add_argument("--output", required=True)
 
+    instructions = commands.add_parser(
+        "coderabbit-instructions",
+        help="print the per-path instructions CodeRabbit reads, from the profiles",
+    )
+    instructions.add_argument("--config", default=CONFIG_PATH)
+
     commands.add_parser("decide", help="decide, label, comment and post the status")
 
     args = parser.parse_args(argv)
@@ -82,6 +93,8 @@ def main(argv=None):
         return cmd_classify(args)
     if args.command == "review-prompt":
         return cmd_review_prompt(args)
+    if args.command == "coderabbit-instructions":
+        return cmd_coderabbit_instructions(args)
     return cmd_decide(args)
 
 
@@ -211,6 +224,21 @@ def cmd_review_prompt(args):
     return 0
 
 
+# --- coderabbit-instructions -----------------------------------------------
+
+
+def cmd_coderabbit_instructions(args):
+    """Print the instructions `.coderabbit.yaml` has to carry, from the profiles."""
+    try:
+        text = review.path_instructions(profiles.load(_read(args.config)))
+    except ValueError as error:
+        print(error)
+        return 1
+    # `end=""`: the YAML already ends with a line break.
+    print(text, end="")
+    return 0
+
+
 # --- decide ----------------------------------------------------------------
 
 
@@ -278,13 +306,10 @@ def cmd_decide(args):
         files_truncated=truncated,
     )
     requirements = plan["requirements"]
-    context = review.context(config, plan, answers=answers, tests=tests)
-    # The comment CodeRabbit reads: its exact body is also how the shepherd
-    # recognises its own trigger when it looks for other people's.
-    trigger = (
-        review.coderabbit_trigger(context)
-        if requirements["ai_review"] and config["ai_reviewer"] == profiles.CODERABBIT
-        else None
+    # CodeRabbit is asked for a review through its label, and only when a profile
+    # needs one: there is nothing to distrust about a reviewer nobody asked.
+    asks_coderabbit = (
+        requirements["ai_review"] and config["ai_reviewer"] == profiles.CODERABBIT
     )
 
     teams = {}
@@ -337,13 +362,15 @@ def cmd_decide(args):
     blocking_shas = state["blocking_shas"]
     triggered = state["triggered"]
 
-    untrusted = _untrusted(reader, repo, number, pull_request, trigger, triggered)
-    # Once per head commit, and only when CodeRabbit has not decided on it: a
-    # second request buys a second review of the same code.
-    if trigger and _should_trigger(config, requirements, tests, reviews, head_sha, triggered):
-        github.post_comment(reader, repo, number, trigger)
-        triggered = {**triggered, head_sha: review.digest(trigger)}
-        print(f"asked CodeRabbit for a review of {head_sha[:7]}")
+    untrusted = _untrusted(reader, repo, number, pull_request, asks_coderabbit)
+    # Once per head commit, and only when CodeRabbit has not decided on it: the
+    # label starts one review of the code, so a second one buys nothing.
+    if asks_coderabbit and _should_trigger(
+        config, requirements, tests, reviews, head_sha, triggered
+    ):
+        github.relabel(writer, repo, number, AI_REVIEW_LABEL)
+        triggered = triggered + [head_sha]
+        print(f"asked CodeRabbit for a review of {head_sha[:7]} with `{AI_REVIEW_LABEL}`")
 
     result = decide(blocking_shas, untrusted)
     if result["blocking"] and head_sha not in blocking_shas:
@@ -410,26 +437,23 @@ def _classifier_answers(classified, questions):
     return {question: answers[question] for question in wanted}, None
 
 
-def _untrusted(reader, repo, number, pull_request, trigger, triggered):
+def _untrusted(reader, repo, number, pull_request, asks_coderabbit):
     """Why CodeRabbit's verdict for this commit cannot be counted.
 
-    Only when the profiles ask CodeRabbit for one: there is nothing to distrust
-    about a reviewer nobody asked.
+    Only when the profiles ask CodeRabbit for one.
     """
-    if trigger is None:
+    if not asks_coderabbit:
         return []
     return review.untrusted_reasons(
         github.issue_comments(reader, repo, number),
-        own_body=trigger,
-        own_digests=triggered.values(),
         description=pull_request.get("body") or "",
     )
 
 
 def _should_trigger(config, requirements, tests, reviews, head_sha, triggered):
-    """Whether the shepherd asks CodeRabbit for a review of this commit.
+    """Whether the shepherd adds the label that starts a CodeRabbit review.
 
-    Shadow mode asks too: CodeRabbit's approval blocks nothing by itself, and a
+    Shadow mode labels too: CodeRabbit's approval blocks nothing by itself, and a
     shadow comment that says what CodeRabbit found is worth more than one that
     says it never looked.
     """
@@ -506,7 +530,7 @@ def _new_to_the_code(client, repo, config, pull_request, files):
 
 
 def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas,
-             triggered=None):
+             triggered=()):
     requirements = plan["requirements"]
     labels = ", ".join(f"`{label}`" for label in plan["labels"])
     lines = [
@@ -560,7 +584,7 @@ def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas,
         "shepherd's only status.</sub>",
         "",
         f"{STATE_MARKER} "
-        f"{json.dumps({'blocking_shas': blocking_shas, 'triggered': triggered or {}})} -->",
+        f"{json.dumps({'blocking_shas': blocking_shas, 'triggered': list(triggered)})} -->",
     ]
     return "\n".join(lines)
 
@@ -618,12 +642,12 @@ def _reviewer_name(config):
 
 
 def _state(comment):
-    """The shepherd's memory across runs: which commits blocked, which it asked about.
+    """The shepherd's memory across runs: which commits blocked, which it labelled.
 
     It lives in the sticky comment the App wrote, next to the marker, so only the
     App's own comment is ever read: a person can comment the marker too.
     """
-    state = {"blocking_shas": [], "triggered": {}}
+    state = {"blocking_shas": [], "triggered": []}
     body = (comment or {}).get("body") or ""
     start = body.find(STATE_MARKER)
     if start < 0:
@@ -638,12 +662,8 @@ def _state(comment):
     if isinstance(shas, list):
         state["blocking_shas"] = [sha for sha in shas if isinstance(sha, str)]
     triggered = payload.get("triggered")
-    if isinstance(triggered, dict):
-        state["triggered"] = {
-            sha: recorded
-            for sha, recorded in triggered.items()
-            if isinstance(sha, str) and isinstance(recorded, str)
-        }
+    if isinstance(triggered, list):
+        state["triggered"] = [sha for sha in triggered if isinstance(sha, str)]
     return state
 
 

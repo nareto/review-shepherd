@@ -26,7 +26,8 @@ on:
   pull_request_review:
     # CodeRabbit submits its review on this event, so this is what re-runs the
     # shepherd once its verdict is in: the job below does nothing, and the
-    # decision workflow reads CodeRabbit's reviews for the head commit.    types: [submitted, dismissed]
+    # decision workflow reads CodeRabbit's reviews for the head commit.
+    types: [submitted, dismissed]
 
 # Nothing here writes to the repository, and no job holds more than the one key
 # it needs: the classifier's key for the classifier, the model key for the AI
