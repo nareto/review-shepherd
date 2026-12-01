@@ -1,9 +1,9 @@
-# Review profiles: the enforcer's configuration.
+# Review profiles: the shepherd's configuration.
 #
 # A profile says which pull requests it matches (`match`) and what has to
 # happen before they merge (`require`). A PR gets the requirements of every
 # profile it matches, and one `profile:<name>` label for each, so the order the
-# profiles are written in doesn't matter. The enforcer reads this file from the
+# profiles are written in doesn't matter. The shepherd reads this file from the
 # base branch, never from the PR.
 #
 # The example is a blockchain infrastructure company. Replace the paths, teams
@@ -18,7 +18,7 @@
 #   new_to_the_code  the author is new here, or an agent opened the PR.
 #   ask_classifier   yes/no questions the classifier answers about the change.
 #                    One `true` answer matches; a missing answer is `false`,
-#                    and a classifier that cannot answer fails the enforcer.
+#                    and a classifier that cannot answer fails the shepherd.
 #   default          the floor: applies when no condition about the PR
 #                    matched. A classifier answer alone does not remove it.
 #
@@ -27,6 +27,17 @@
 # so no question is asked at all. Only allowed when the match is `every_file_in`
 # and nothing else: on a profile that also matches by glob, one file that does
 # not match would switch the questions off for every other profile.
+#
+# description, bug_cost, blocks_merge: free text a profile may carry, written
+# once with the profile and read as context, never as a condition.
+#   description   what this profile is, in one line.
+#   bug_cost      what a bug here costs: how bad, how far it spreads, whether
+#                 it can be undone.
+#   blocks_merge  what the AI review should treat as stopping the merge here.
+# The classifier gets the description of the profile each question comes from;
+# the AI review gets all three for every profile that matched. Keep them short
+# and concrete: they are sent with every review, and a reviewer wading through
+# prose skims it.
 #
 # require: the union of the profiles that matched.
 #   checks        suite names from `suites`.
@@ -40,6 +51,13 @@
 # Two AI steps, with a setting and a job each:
 #   ai_reviewer        `coderabbit` or `chief`: who finds the bugs. Unset means
 #                      `coderabbit`.
+#   ai_review_after_tests  true (the default): the AI review starts only once
+#                      every required suite passed. A failing or missing suite
+#                      means no review of that commit, which saves its cost on
+#                      a pull request that is broken anyway; the decision still
+#                      fails closed on the suites. false runs the review next to
+#                      the tests: faster, and it reviews commits the tests would
+#                      have rejected.
 #   classifier         `jev` or `claude`: who answers `ask_classifier`. Unset
 #                      means `jev`.
 #   classifier_threshold  Jev's answer counts as yes at or above this
@@ -55,7 +73,7 @@
 # `classifier` outside its list, a suite name outside [a-z0-9._-], a required
 # suite that `suites` does not define, a missing default profile, or
 # `skip_classifier` on a profile whose match is more than `every_file_in`. The
-# enforcer then fails closed: the decision workflow posts a failing status.
+# shepherd then fails closed: the decision workflow posts a failing status.
 #
 # Globs: `*` matches within one path segment, `**` across segments, so
 # `**/*.md` also matches README.md. Paths are repo-relative.
@@ -72,6 +90,10 @@ mode: shadow
 # CodeRabbit's own approvals and change requests, `chief` runs chief in the
 # workflow.
 ai_reviewer: coderabbit
+
+# Sequential, the default: no AI review of a commit whose suites did not pass.
+# false runs the review alongside the tests instead.
+ai_review_after_tests: true
 
 # Who answers `ask_classifier`, in its own job with its own key: `jev` (the
 # default) asks TypeSafe's System One API with `TYPESAFE_API_KEY`, `claude` runs
@@ -90,7 +112,7 @@ fallback_team: engineers
 # backs a particular number of months.
 history_months: 12
 
-# After this many rounds of AI review with blocking findings, the enforcer stops
+# After this many rounds of AI review with blocking findings, the shepherd stops
 # waiting on the AI and asks a person instead. Applies to both reviewers.
 max_ai_review_rounds: 3
 
@@ -103,7 +125,7 @@ agents:
 
 # Suite name -> shell command. These are placeholders: point them at your own
 # test targets. The commands come from this file on the base branch, so a PR
-# cannot change what the enforcer runs. A suite that does not run fails it.
+# cannot change what the shepherd runs. A suite that does not run fails it.
 suites:
   unit: make test-unit
   invariants: make test-invariants
@@ -116,9 +138,12 @@ suites:
 
 profiles:
   critical:
+    description: "Who can move funds or sign transactions: contracts, consensus, the signer and migrations."
+    bug_cost: "Funds can be lost or stolen, and a signed transaction cannot be undone; a bug here reaches every user at once."
+    blocks_merge: "Anything that changes who can move funds, what gets signed, or an invariant the chain relies on."
     match:
       # `.github/**` and `.coderabbit.yaml` are here on purpose: a PR that edits
-      # the enforcer, or the reviewer's own configuration, cannot loosen it.
+      # the shepherd, or the reviewer's own configuration, cannot loosen it.
       # CI workflow files always need a person.
       any_file_in:
         - contracts/**
@@ -135,6 +160,9 @@ profiles:
       approvals: {team: protocol, count: 2}
 
   user-facing:
+    description: "What a user sees and what they sign: the web app, the wallet and the mobile app."
+    bug_cost: "A user approves the wrong transaction or trusts a wrong balance, and a release spreads that to everyone who updates."
+    blocks_merge: "A wrong amount, recipient or network, or a signing prompt that does not match the transaction."
     match:
       any_file_in:
         - web/**
@@ -152,6 +180,9 @@ profiles:
         - {team: qa, count: 1}
 
   new-to-the-code:
+    description: "The author is new here, or an agent opened the pull request on its own."
+    bug_cost: "Unfamiliar code with no history on these paths: the mistakes are the ones nobody on the team would make."
+    blocks_merge: "Missing tests for the new behavior, or a change whose context is not explained."
     match:
       new_to_the_code: true
     require:
@@ -162,6 +193,9 @@ profiles:
       approvals: {team: engineers, count: 1, knows_the_code: true}
 
   standard:
+    description: "Everything else: the floor for a pull request no other profile matched."
+    bug_cost: "A bug stays inside this repository and a revert takes it away."
+    blocks_merge: "A real defect, a broken build, or a missing test for the change."
     match:
       default: true
     require:
@@ -169,6 +203,9 @@ profiles:
       ai_review: true
 
   docs:
+    description: "Documentation only: no code ships from this pull request."
+    bug_cost: "A reader follows a wrong instruction; nothing runs and nothing is lost."
+    blocks_merge: "Instructions that do not match what the code does."
     match:
       # every changed file matches
       every_file_in:

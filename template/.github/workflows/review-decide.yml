@@ -1,9 +1,11 @@
-# The review enforcer, privileged half.
+# The review shepherd, privileged half.
 #
 # `workflow_run` runs this file from the default branch, so a pull request cannot
 # change it, and this is the only place the App's key exists. It reads the
 # checked workflow's artifacts as data: it never checks out or runs pull request
-# code.
+# code. With CodeRabbit as the AI reviewer it also posts the comment that asks
+# CodeRabbit for a review, as `github-actions[bot]`: CodeRabbit ignores commands
+# from third-party Apps, so the App's token cannot be the one that asks.
 #
 # Copy to .github/workflows/review-decide.yml. The name in `workflows:` must
 # match the `name:` of review-check.yml.
@@ -22,7 +24,7 @@ concurrency:
   # One decision per head commit. A review event re-triggers this for the same
   # commit, and only a run that starts later has seen the later reviews, so
   # cancel the older run: the writer that survives is the one with the freshest
-  # facts, and it rewrites the same `review-enforcer/decision` context. A
+  # facts, and it rewrites the same `review-shepherd/decision` context. A
   # cancelled run posts no status, so the context keeps its previous state until
   # the newer run sets it.
   group: review-decide-${{ github.event.workflow_run.head_sha }}
@@ -32,19 +34,27 @@ jobs:
   decide:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # The environment holds REVIEW_ENFORCER_APP_ID and
-    # REVIEW_ENFORCER_APP_PRIVATE_KEY. Limit its deployment branches to the
+    # The environment holds REVIEW_SHEPHERD_APP_ID and
+    # REVIEW_SHEPHERD_APP_PRIVATE_KEY. Limit its deployment branches to the
     # default branch: only this workflow, running that branch's copy of itself,
     # may read them. `deployment: false` keeps the secrets and the branch rule
-    # and records no deployment, so an enforcer that runs on every push leaves
+    # and records no deployment, so a shepherd that runs on every push leaves
     # the Deployments tab alone.
     environment:
-      name: review-enforcer
+      name: review-shepherd
       deployment: false
     permissions:
       contents: read
       actions: read
       pull-requests: read
+      # The CodeRabbit trigger is a PR comment, and a PR is an issue to the
+      # comments endpoint (`POST /repos/{owner}/{repo}/issues/{number}/comments`):
+      # GitHub's docs list `issues: write` for it. It is the narrowest grant that
+      # can create one. The shepherd posts it with this token rather than with
+      # the App's, because CodeRabbit acts on commands from
+      # `github-actions[bot]` and ignores third-party Apps
+      # (https://github.com/geolonia/pointsman/issues/220).
+      issues: write
     steps:
       # The default branch. Never a ref from the event: the event's head is a
       # pull request's commit, and this job holds a key that writes.
@@ -58,8 +68,8 @@ jobs:
         with:
           # v3 prefers `client-id`, which takes the App's Client ID; `app-id` is
           # the legacy spelling and is what the environment's secret holds.
-          app-id: ${{ secrets.REVIEW_ENFORCER_APP_ID }}
-          private-key: ${{ secrets.REVIEW_ENFORCER_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.REVIEW_SHEPHERD_APP_ID }}
+          private-key: ${{ secrets.REVIEW_SHEPHERD_APP_PRIVATE_KEY }}
           # Narrow the token to what this job uses. The App's own grant is
           # wider: `contents: write` is there for marking a draft ready for
           # review, so this token could push. That is why this job runs from the
@@ -73,20 +83,22 @@ jobs:
           permission-statuses: write
           permission-members: read
 
-      - name: Install the enforcer's one dependency
+      - name: Install the shepherd's one dependency
         run: |
-          python3 -m venv "$RUNNER_TEMP/enforcer"
-          "$RUNNER_TEMP/enforcer/bin/pip" install --quiet pyyaml==6.0.4
+          python3 -m venv "$RUNNER_TEMP/shepherd"
+          "$RUNNER_TEMP/shepherd/bin/pip" install --quiet pyyaml==6.0.4
 
-      # GITHUB_TOKEN reads; the App token is what the labels, comment, review
-      # request, draft state and commit status are attributed to.
+      # GITHUB_TOKEN reads, posts the CodeRabbit trigger and reads every comment
+      # the distrust rule has to see; the App token is what the labels, the
+      # sticky comment, the review request, the draft state and the commit status
+      # are attributed to.
       - name: Decide and enforce
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          REVIEW_ENFORCER_TOKEN: ${{ steps.app.outputs.token }}
-          # The App's login, `<slug>[bot]`. The enforcer adopts only comments
+          REVIEW_SHEPHERD_TOKEN: ${{ steps.app.outputs.token }}
+          # The App's login, `<slug>[bot]`. The shepherd adopts only comments
           # this login wrote, and an installation token cannot read `/user` to
           # find it out, so the token action's `app-slug` output names it here.
-          REVIEW_ENFORCER_BOT: ${{ steps.app.outputs.app-slug }}[bot]
+          REVIEW_SHEPHERD_BOT: ${{ steps.app.outputs.app-slug }}[bot]
         run: |
-          "$RUNNER_TEMP/enforcer/bin/python" .github/review-enforcer/enforcer.py decide
+          "$RUNNER_TEMP/shepherd/bin/python" .github/review-shepherd/shepherd.py decide

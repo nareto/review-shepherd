@@ -1,7 +1,7 @@
 [project]
 name = "review-profiles"
 version = "1.0.0"
-description = "Review profiles for GitHub pull requests: a review enforcer that labels a PR, runs its profile's checks, and posts one required status."
+description = "Review profiles for GitHub pull requests: a review shepherd that labels a PR, runs its profile's checks, and posts one required status."
 requires-python = ">=3.12"
 dependencies = ["pyyaml>=6.0,<7"]
 
@@ -10,6 +10,6 @@ dev = ["pytest>=8.4"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# The enforcer is a set of scripts run as `python .github/review-enforcer/enforcer.py`,
+# The shepherd is a set of scripts run as `python .github/review-shepherd/shepherd.py`,
 # which puts that directory on sys.path; tests import the same modules.
-pythonpath = ["template/.github/review-enforcer"]
+pythonpath = ["template/.github/review-shepherd"]

@@ -1,6 +1,6 @@
 """Whether one pull request's composed requirements are met.
 
-Pure logic: it takes the facts the enforcer collected and returns a state plus the
+Pure logic: it takes the facts the shepherd collected and returns a state plus the
 reasons a person would want to read. Fail closed everywhere: a required input
 that is missing is a failure, never a pass.
 """
@@ -14,7 +14,7 @@ BLOCKING = ("P0", "P1")
 # CodeRabbit reviews as a bot, so its approval is never a person's approval. With
 # automatic approvals on it submits CHANGES_REQUESTED while something blocks and
 # APPROVED of the reviewed commit once nothing does; that review, for this
-# commit, is the enforcer's verdict. Its check run is not: it fails open on a review
+# commit, is the shepherd's verdict. Its check run is not: it fails open on a review
 # that was skipped or rate-limited.
 CODERABBIT_LOGIN = "coderabbitai[bot]"
 CODERABBIT_CHANGES_REQUESTED = {
@@ -26,7 +26,8 @@ CODERABBIT_CHANGES_REQUESTED = {
 
 def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team_members,
              author, head_sha, rounds=0, max_ai_review_rounds=3,
-             knows_the_code=frozenset()):
+             knows_the_code=frozenset(), ai_review_after_tests=False,
+             ai_review_untrusted=()):
     """Return the state to report, the reasons for it, and whether to promote.
 
     `tests` maps a suite name to its conclusion and is None when the artifact is
@@ -37,11 +38,36 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
     `team_members` maps a team slug to its logins, or to None when the team
     could not be read. `knows_the_code` is the set of logins that committed to or
     reviewed the changed paths before, and an approval that asks for someone who
-    knows the code counts only those.
+    knows the code counts only those. `ai_review_after_tests` says the AI review
+    starts only once every required suite passed, and `ai_review_untrusted` why
+    CodeRabbit's verdict for this commit cannot be counted.
     """
     failures, pending, notes = [], [], []
 
-    if requirements["ai_review"]:
+    # The suites first: a suite that did not run or did not pass is a failure
+    # whatever the AI review says, and `ai_review_after_tests` needs to know.
+    for suite in requirements["checks"]:
+        conclusion = (tests or {}).get(suite)
+        if conclusion is None:
+            failures.append(f"tests: `{suite}` did not run")
+        elif conclusion != "success":
+            failures.append(f"tests: `{suite}` was {conclusion}")
+    tests_passed = all(
+        (tests or {}).get(suite) == "success" for suite in requirements["checks"]
+    )
+
+    if requirements["ai_review"] and ai_review_untrusted:
+        ai_state, blocking = "untrusted", []
+        pending.append(
+            "AI review: not trusted, because " + "; ".join(ai_review_untrusted)
+            + "; delete that comment or block and the next run counts CodeRabbit's "
+            "review again"
+        )
+    elif requirements["ai_review"] and ai_review_after_tests and not tests_passed:
+        # The AI review is asked for only once the suites passed, so nothing is
+        # missing here: the failing suites already fail the decision.
+        ai_state, blocking = "waiting-for-tests", []
+    elif requirements["ai_review"]:
         ai_state, blocking = _ai_review_verdict(
             ai_reviewer, ai_review, reviews, head_sha, failures, pending
         )
@@ -49,13 +75,6 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
             notes.append(_blocking_note(ai_reviewer, blocking))
     else:
         ai_state, blocking = "not-required", []
-
-    for suite in requirements["checks"]:
-        conclusion = (tests or {}).get(suite)
-        if conclusion is None:
-            failures.append(f"tests: `{suite}` did not run")
-        elif conclusion != "success":
-            failures.append(f"tests: `{suite}` was {conclusion}")
 
     approvals = _approvals(
         reviews, requirements["approvals"], team_members, author, head_sha, knows_the_code
@@ -93,7 +112,7 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
         # A draft goes to people once the AI review has nothing blocking to say,
         # and also when the round cap sends it there. A review that is missing or
         # still running is neither: promoting on it pings code owners about code
-        # the enforcer has not finished looking at.
+        # the shepherd has not finished looking at.
         "promote": ai_state in ("not-required", "clear") or rounds_exhausted,
         "demote": bool(blocking) and not rounds_exhausted,
         "approvals": approvals,
@@ -110,16 +129,17 @@ def _ai_review_verdict(ai_reviewer, ai_review, reviews, head_sha, failures, pend
     """The AI review's blocking findings, and how far its verdict got.
 
     The first value is `"clear"` when there is nothing blocking, `"blocking"`
-    when there is, `"missing"` when the job's output is not there, `"invalid"`
+    when there is, `"missing"` when chief's output is not there, `"invalid"`
     when chief's output does not have the expected shape, or `"waiting"` when
     CodeRabbit has not decided on this commit yet. None of the last three is a
     pass, so none of them promotes a draft.
+
+    CodeRabbit's verdict is its review of the head commit: the artifact only
+    carries chief's findings, so with `ai_reviewer: coderabbit` none is expected
+    and an absent review is `waiting`, not `missing`.
     """
-    if ai_review is None:
-        failures.append("AI review: the output is missing")
-        return "missing", []
     if ai_reviewer == profiles.CODERABBIT:
-        decision = _coderabbit_decision(reviews)
+        decision = coderabbit_decision(reviews)
         if decision is None or decision.get("commit_id") != head_sha:
             # An older commit's approval is for code that is no longer there.
             pending.append(
@@ -129,6 +149,9 @@ def _ai_review_verdict(ai_reviewer, ai_review, reviews, head_sha, failures, pend
         if decision.get("state") == "CHANGES_REQUESTED":
             return "blocking", [dict(CODERABBIT_CHANGES_REQUESTED)]
         return "clear", []
+    if ai_review is None:
+        failures.append("AI review: the output is missing")
+        return "missing", []
     before = len(failures)
     findings = _ai_findings(ai_review, failures)
     if len(failures) > before:
@@ -137,7 +160,7 @@ def _ai_review_verdict(ai_reviewer, ai_review, reviews, head_sha, failures, pend
     return ("blocking" if blocking else "clear"), blocking
 
 
-def _coderabbit_decision(reviews):
+def coderabbit_decision(reviews):
     """CodeRabbit's current decision: the latest of its approvals and change requests.
 
     A COMMENTED, DISMISSED or PENDING review says nothing about whether its

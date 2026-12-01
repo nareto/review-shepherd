@@ -1,13 +1,16 @@
-"""The enforcer command line.
+"""The shepherd command line.
 
 `plan` reads the profiles from the checked-out base commit and tells the
 unprivileged workflow which profiles a pull request matches, which questions the
-classifier still has to answer, which AI review it needs and which test suites to
-run. `classify` asks those questions and writes the classifier's answers.
-`decide` runs from the default branch in the privileged workflow, reads the
-first workflow's artifacts as data, and posts `review-enforcer/decision`.
+classifier still has to answer, which AI review it needs, the context that
+review gets and which test suites to run. `classify` asks those questions and
+writes the classifier's answers. `review-prompt` fills the review prompt from
+the base branch with that context. `decide` runs from the default branch in the
+privileged workflow, reads the first workflow's artifacts as data, asks
+CodeRabbit for a review when the profiles want one, and posts
+`review-shepherd/decision`.
 
-All three are run as `python .github/review-enforcer/enforcer.py <command>`, so
+All of them are run as `python .github/review-shepherd/shepherd.py <command>`, so
 this directory is on `sys.path` and the modules next to it import as plain
 modules.
 """
@@ -17,17 +20,20 @@ import argparse
 import json
 import os
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import classifier
 import evaluate
 import github
 import profiles
+import review
 
-MARKER = "<!-- review-enforcer:decision -->"
-STATE_MARKER = "<!-- review-enforcer:state"
+MARKER = "<!-- review-shepherd:decision -->"
+STATE_MARKER = "<!-- review-shepherd:state"
 WORKFLOW_FILE = "review-check.yml"
 CONFIG_PATH = ".github/review-profiles.yml"
+REVIEW_PROMPT = ".github/review-shepherd/review-prompt.md"
 CLASSIFIER_OUTPUT = "classifier.json"
 # The reviewer search checks this many team members for a history here: the
 # search API allows 30 requests a minute and each check is one.
@@ -55,6 +61,18 @@ def main(argv=None):
     ask.add_argument("--diff", help="the change, as `git diff base...head`")
     ask.add_argument("--output", default=CLASSIFIER_OUTPUT)
 
+    render = commands.add_parser(
+        "review-prompt", help="fill the review prompt the AI reviewer gets"
+    )
+    render.add_argument(
+        "--template", default=REVIEW_PROMPT, help="the base branch's review prompt"
+    )
+    render.add_argument("--context", required=True, help="the context section, as a file")
+    render.add_argument("--base-ref", required=True)
+    render.add_argument("--merge-base", required=True)
+    render.add_argument("--findings", default=".chief/review/findings.yaml")
+    render.add_argument("--output", required=True)
+
     commands.add_parser("decide", help="decide, label, comment and post the status")
 
     args = parser.parse_args(argv)
@@ -62,6 +80,8 @@ def main(argv=None):
         return cmd_plan(args)
     if args.command == "classify":
         return cmd_classify(args)
+    if args.command == "review-prompt":
+        return cmd_review_prompt(args)
     return cmd_decide(args)
 
 
@@ -83,15 +103,19 @@ def cmd_plan(args):
         new_to_the_code=new_to_the_code,
         files_truncated=truncated,
     )
+    answers = _answers(args.answers)
     plan = profiles.compose(
         config,
         changed_files=files,
         new_to_the_code=new_to_the_code,
-        answers=_answers(args.answers),
+        answers=answers,
         files_truncated=truncated,
     )
 
     requirements = plan["requirements"]
+    # The AI review runs only after the suites when `ai_review_after_tests` is on,
+    # so its context can say they passed: the builder claims that only then.
+    context = review.context(config, plan, answers=answers, suites_passed=True)
     # One command, two jobs' worth of outputs: `match` reads the questions and
     # which classifier and reviewer to use, `plan` reads the rest once the
     # classifier's answers are in. Each job reads the keys it names.
@@ -99,6 +123,7 @@ def cmd_plan(args):
         "questions": json.dumps(questions),
         "classifier": config["classifier"],
         "ai_reviewer": config["ai_reviewer"],
+        "ai_review_after_tests": _bool(config["ai_review_after_tests"]),
         "matrix": json.dumps({
             "include": [
                 {"suite": name, "command": config["suites"][name]}
@@ -107,6 +132,7 @@ def cmd_plan(args):
         }),
         "suites": json.dumps(requirements["checks"]),
         "ai_review": _bool(requirements["ai_review"]),
+        "ai_review_context": context,
     })
     print(f"matched {', '.join(plan['matched'])}; {len(questions)} question(s) left")
     return 0
@@ -164,6 +190,27 @@ def cmd_classify(args):
     return 0
 
 
+# --- review-prompt ---------------------------------------------------------
+
+
+def cmd_review_prompt(args):
+    try:
+        rendered = review.render_prompt(
+            _read(args.template),
+            base_ref=args.base_ref,
+            merge_base=args.merge_base,
+            findings_path=args.findings,
+            context=_read(args.context),
+        )
+    except ValueError as error:
+        print(error)
+        return 1
+    with open(args.output, "w", encoding="utf-8") as handle:
+        handle.write(rendered)
+    print(f"wrote the review prompt to {args.output}")
+    return 0
+
+
 # --- decide ----------------------------------------------------------------
 
 
@@ -174,7 +221,7 @@ def cmd_decide(args):
     head_sha = event["head_sha"]
     target_url = event.get("html_url")
     reader = github.Client(os.environ["GITHUB_TOKEN"])
-    writer = github.Client(os.environ["REVIEW_ENFORCER_TOKEN"])
+    writer = github.Client(os.environ["REVIEW_SHEPHERD_TOKEN"])
 
     head_repository = event.get("head_repository") or {}
     number = github.find_pull_number(
@@ -231,6 +278,14 @@ def cmd_decide(args):
         files_truncated=truncated,
     )
     requirements = plan["requirements"]
+    context = review.context(config, plan, answers=answers, tests=tests)
+    # The comment CodeRabbit reads: its exact body is also how the shepherd
+    # recognises its own trigger when it looks for other people's.
+    trigger = (
+        review.coderabbit_trigger(context)
+        if requirements["ai_review"] and config["ai_reviewer"] == profiles.CODERABBIT
+        else None
+    )
 
     teams = {}
     for team in requirements["approvals"]:
@@ -251,7 +306,7 @@ def cmd_decide(args):
         reader, repo, sorted({login.lower() for login in reviewers} & members), files, config
     )
 
-    def decide(blocking_shas):
+    def decide(blocking_shas, untrusted=()):
         return evaluate.evaluate(
             mode=config["mode"],
             requirements=requirements,
@@ -265,28 +320,41 @@ def cmd_decide(args):
             rounds=len(blocking_shas),
             max_ai_review_rounds=config["max_ai_review_rounds"],
             knows_the_code=known,
+            ai_review_after_tests=config["ai_review_after_tests"],
+            ai_review_untrusted=untrusted,
         )
 
     # The comment is adopted only when the App wrote it: a person can comment the
-    # marker, and the enforcer cannot edit a comment it does not own. The login
+    # marker, and the shepherd cannot edit a comment it does not own. The login
     # comes from the token action's `app-slug` output, not from the API: an
     # installation token cannot read `/user`.
-    bot = os.environ.get("REVIEW_ENFORCER_BOT", "").strip()
+    bot = os.environ.get("REVIEW_SHEPHERD_BOT", "").strip()
     if not bot:
-        _fail(writer, repo, head_sha, "REVIEW_ENFORCER_BOT is not set")
+        _fail(writer, repo, head_sha, "REVIEW_SHEPHERD_BOT is not set")
         return 0
     comment = github.find_comment(reader, repo, number, MARKER, bot)
-    blocking_shas = _blocking_shas(comment)
-    result = decide(blocking_shas)
+    state = _state(comment)
+    blocking_shas = state["blocking_shas"]
+    triggered = state["triggered"]
+
+    untrusted = _untrusted(reader, repo, number, pull_request, trigger, triggered)
+    # Once per head commit, and only when CodeRabbit has not decided on it: a
+    # second request buys a second review of the same code.
+    if trigger and _should_trigger(config, requirements, tests, reviews, head_sha, triggered):
+        github.post_comment(reader, repo, number, trigger)
+        triggered = {**triggered, head_sha: review.digest(trigger)}
+        print(f"asked CodeRabbit for a review of {head_sha[:7]}")
+
+    result = decide(blocking_shas, untrusted)
     if result["blocking"] and head_sha not in blocking_shas:
         # A new commit with blocking findings is one more round of the loop.
         blocking_shas = blocking_shas + [head_sha]
-        result = decide(blocking_shas)
+        result = decide(blocking_shas, untrusted)
 
     github.set_labels(writer, repo, number, plan["labels"])
     github.upsert_comment(
         writer, repo, number, MARKER,
-        _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas),
+        _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas, triggered),
         bot,
     )
 
@@ -328,21 +396,55 @@ def _classifier_answers(classified, questions):
     A question the artifact does not answer is not a no: the profiles it could
     have matched cannot be ruled out, so `decide` fails closed on it.
     """
-    if not questions:
+    wanted = [question["question"] for question in questions]
+    if not wanted:
         return {}, None
     answers = classified.get("answers") if isinstance(classified, dict) else None
     if not isinstance(answers, dict):
         return {}, "the classifier artifact is missing or holds no answers"
     unanswered = [
-        question for question in questions if not isinstance(answers.get(question), bool)
+        question for question in wanted if not isinstance(answers.get(question), bool)
     ]
     if unanswered:
         return {}, "no answer for " + ", ".join(unanswered)
-    return {question: answers[question] for question in questions}, None
+    return {question: answers[question] for question in wanted}, None
+
+
+def _untrusted(reader, repo, number, pull_request, trigger, triggered):
+    """Why CodeRabbit's verdict for this commit cannot be counted.
+
+    Only when the profiles ask CodeRabbit for one: there is nothing to distrust
+    about a reviewer nobody asked.
+    """
+    if trigger is None:
+        return []
+    return review.untrusted_reasons(
+        github.issue_comments(reader, repo, number),
+        own_body=trigger,
+        own_digests=triggered.values(),
+        description=pull_request.get("body") or "",
+    )
+
+
+def _should_trigger(config, requirements, tests, reviews, head_sha, triggered):
+    """Whether the shepherd asks CodeRabbit for a review of this commit.
+
+    Shadow mode asks too: CodeRabbit's approval blocks nothing by itself, and a
+    shadow comment that says what CodeRabbit found is worth more than one that
+    says it never looked.
+    """
+    if head_sha in triggered:
+        return False
+    decision = evaluate.coderabbit_decision(reviews)
+    if decision is not None and decision.get("commit_id") == head_sha:
+        return False
+    if not config["ai_review_after_tests"]:
+        return True
+    return all((tests or {}).get(suite) == "success" for suite in requirements["checks"])
 
 
 def _ask_a_person(reader, writer, repo, config, plan, result, pull_request, files, teams):
-    """Request one reviewer who has worked on these paths, if the enforcer is waiting."""
+    """Request one reviewer who has worked on these paths, if the shepherd is waiting."""
     if result["failures"] or result["blocking"] or not result["pending"]:
         return
     short = [
@@ -403,17 +505,18 @@ def _new_to_the_code(client, repo, config, pull_request, files):
 # --- the comment and the status -------------------------------------------
 
 
-def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas):
+def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas,
+             triggered=None):
     requirements = plan["requirements"]
     labels = ", ".join(f"`{label}`" for label in plan["labels"])
     lines = [
         MARKER,
-        f"## review enforcer: {labels}",
+        f"## review shepherd: {labels}",
         "",
     ]
     if config["mode"] == "shadow":
         lines += [
-            "**Shadow mode:** this enforcer blocks nothing yet. Below is what it would require.",
+            "**Shadow mode:** this shepherd blocks nothing yet. Below is what it would require.",
             "",
         ]
 
@@ -435,7 +538,7 @@ def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas):
     if plan["files_truncated"]:
         lines += [
             "",
-            "- The changed file list was truncated, so the enforcer cannot see the "
+            "- The changed file list was truncated, so the shepherd cannot see the "
             "whole pull request: every profile applies.",
         ]
 
@@ -453,10 +556,11 @@ def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas):
 
     lines += [
         "",
-        f"<sub>Evaluated `{head_sha}`. `review-enforcer/decision` is this "
-        "enforcer's only status.</sub>",
+        f"<sub>Evaluated `{head_sha}`. `review-shepherd/decision` is this "
+        "shepherd's only status.</sub>",
         "",
-        f"{STATE_MARKER} {json.dumps({'blocking_shas': blocking_shas})} -->",
+        f"{STATE_MARKER} "
+        f"{json.dumps({'blocking_shas': blocking_shas, 'triggered': triggered or {}})} -->",
     ]
     return "\n".join(lines)
 
@@ -483,9 +587,16 @@ def _ai_review_cell(config, result):
     """The AI review's row in the comment: why it passed, or where it is stuck."""
     state = result["ai_review_state"]
     if state == "missing":
-        return "missing: the enforcer fails closed"
+        return "missing: the shepherd fails closed"
     if state == "invalid":
-        return "output not in the expected shape: the enforcer fails closed"
+        return "output not in the expected shape: the shepherd fails closed"
+    if state == "untrusted":
+        return (
+            "untrusted: someone else asked CodeRabbit for a review, so its "
+            "verdict does not count"
+        )
+    if state == "waiting-for-tests":
+        return "waiting for the tests to pass: the review runs after them"
     if state == "waiting":
         return f"waiting for {_reviewer_name(config)}'s review of this commit"
     if state == "blocking":
@@ -506,22 +617,39 @@ def _reviewer_name(config):
     return "CodeRabbit" if config["ai_reviewer"] == profiles.CODERABBIT else "chief"
 
 
-def _blocking_shas(comment):
-    """The head commits that already had blocking AI review findings."""
-    if not comment:
-        return []
-    body = comment.get("body") or ""
+def _state(comment):
+    """The shepherd's memory across runs: which commits blocked, which it asked about.
+
+    It lives in the sticky comment the App wrote, next to the marker, so only the
+    App's own comment is ever read: a person can comment the marker too.
+    """
+    state = {"blocking_shas": [], "triggered": {}}
+    body = (comment or {}).get("body") or ""
     start = body.find(STATE_MARKER)
     if start < 0:
-        return []
-    payload = body[start + len(STATE_MARKER):].split("-->")[0]
+        return state
     try:
-        shas = json.loads(payload).get("blocking_shas")
+        payload = json.loads(body[start + len(STATE_MARKER):].split("-->")[0])
     except (json.JSONDecodeError, AttributeError):
-        return []
-    if not isinstance(shas, list):
-        return []
-    return [sha for sha in shas if isinstance(sha, str)]
+        return state
+    if not isinstance(payload, dict):
+        return state
+    shas = payload.get("blocking_shas")
+    if isinstance(shas, list):
+        state["blocking_shas"] = [sha for sha in shas if isinstance(sha, str)]
+    triggered = payload.get("triggered")
+    if isinstance(triggered, dict):
+        state["triggered"] = {
+            sha: recorded
+            for sha, recorded in triggered.items()
+            if isinstance(sha, str) and isinstance(recorded, str)
+        }
+    return state
+
+
+def _blocking_shas(comment):
+    """The head commits that already had blocking AI review findings."""
+    return _state(comment)["blocking_shas"]
 
 
 def _fail(client, repo, head_sha, description):
@@ -564,7 +692,8 @@ def _question_list(path):
     except (json.JSONDecodeError, UnicodeDecodeError, OSError) as error:
         raise SystemExit(f"cannot read the questions from {path}: {error}")
     if not isinstance(questions, list) or not all(
-        isinstance(question, str) for question in questions
+        isinstance(question, dict) and isinstance(question.get("question"), str)
+        for question in questions
     ):
         raise SystemExit(f"{path} is not a JSON list of questions")
     return questions
@@ -593,7 +722,14 @@ def _output(values):
         return
     with open(path, "a", encoding="utf-8") as handle:
         for key, value in values.items():
-            handle.write(f"{key}={value}\n")
+            value = str(value)
+            if "\n" not in value:
+                handle.write(f"{key}={value}\n")
+                continue
+            # A value with lines in it needs the delimiter form: `key=value`
+            # keeps only the first line.
+            delimiter = f"ghadelimiter_{uuid.uuid4().hex}"
+            handle.write(f"{key}<<{delimiter}\n{value}\n{delimiter}\n")
 
 
 def _bool(value):

@@ -4,7 +4,7 @@ Pure logic: no network, no files. `load` validates one YAML document.
 `matched_by_facts` and `classifier_questions` decide, without any model, which
 profiles a pull request already matches and which questions the classifier has
 left to answer. `compose` turns the facts about one pull request into one
-requirement set and one label per matched profile. The enforcer reads the file
+requirement set and one label per matched profile. The shepherd reads the file
 from the base branch, never from the pull request.
 """
 from __future__ import annotations
@@ -35,6 +35,7 @@ DEFAULT_CLASSIFIER_THRESHOLD = 0.3
 TOP_LEVEL = {
     "mode",
     "ai_reviewer",
+    "ai_review_after_tests",
     "classifier",
     "classifier_threshold",
     "everyone_needs_a_person",
@@ -45,7 +46,18 @@ TOP_LEVEL = {
     "suites",
     "profiles",
 }
-PROFILE_KEYS = {"match", "require", "skip_classifier"}
+PROFILE_KEYS = {
+    "match",
+    "require",
+    "skip_classifier",
+    "description",
+    "bug_cost",
+    "blocks_merge",
+}
+# Free text a profile may carry next to its `match` and `require`: what it is,
+# what a bug here costs, and what the AI review should treat as stopping the
+# merge. Read as context and never as a condition: they add no requirement.
+PROSE_KEYS = ("description", "bug_cost", "blocks_merge")
 MATCH_KEYS = {"any_file_in", "every_file_in", "new_to_the_code", "ask_classifier", "default"}
 REQUIRE_KEYS = {"checks", "ai_review", "approvals"}
 APPROVAL_KEYS = {"team", "count", "knows_the_code"}
@@ -66,6 +78,9 @@ def load(text):
         raise ValueError(
             f"ai_reviewer must be one of {', '.join(AI_REVIEWERS)}, not {ai_reviewer!r}"
         )
+    ai_review_after_tests = _boolean(
+        data.get("ai_review_after_tests", True), "ai_review_after_tests"
+    )
     classifier = data.get("classifier", DEFAULT_CLASSIFIER)
     if classifier not in CLASSIFIERS:
         raise ValueError(
@@ -111,6 +126,7 @@ def load(text):
     config = {
         "mode": mode,
         "ai_reviewer": ai_reviewer,
+        "ai_review_after_tests": ai_review_after_tests,
         "classifier": classifier,
         "classifier_threshold": float(threshold),
         "everyone_needs_a_person": everyone,
@@ -146,6 +162,7 @@ def load(text):
             "match": match,
             "require": require,
             "skip_classifier": skip_classifier,
+            **_prose(raw, name),
         }
 
     if len(defaults) != 1:
@@ -155,6 +172,17 @@ def load(text):
         )
     config["default_profile"] = defaults[0]
     return config
+
+
+def _prose(raw, name):
+    """The profile's optional prose fields, empty when it has none."""
+    prose = {}
+    for key in PROSE_KEYS:
+        value = raw.get(key, "")
+        if not isinstance(value, str):
+            raise ValueError(f"profile {name!r}'s {key} must be a string")
+        prose[key] = value.strip()
+    return prose
 
 
 def _load_match(raw, name):
@@ -227,7 +255,7 @@ def _load_approvals(raw, name):
 def matched_by_facts(config, *, changed_files, new_to_the_code, files_truncated=False):
     """The profiles the facts about the pull request match, before any answer.
 
-    A truncated changed-file list matches every profile: the enforcer cannot see
+    A truncated changed-file list matches every profile: the shepherd cannot see
     the whole pull request, so it assumes the worst. The default profile is the
     floor for a pull request that no fact about it matched.
     """
@@ -247,6 +275,11 @@ def classifier_questions(config, *, changed_files, new_to_the_code,
                          files_truncated=False):
     """The `ask_classifier` questions the classifier has to answer, if it runs at all.
 
+    Each one is `{question, profile, profile_description}`: the classifier is
+    told which profile asks it and what that profile is, and a question two
+    profiles ask is asked once, with the description of the first of them in the
+    order the profiles are written in.
+
     Rule 1: only a profile no fact about the pull request matched can still be
     added, so its questions are the only ones worth asking. Rule 2: a matched
     profile with `skip_classifier` says this kind of change is never worth a
@@ -262,13 +295,19 @@ def classifier_questions(config, *, changed_files, new_to_the_code,
     )
     if any(config["profiles"][name]["skip_classifier"] for name in matched):
         return []
-    questions = []
+    questions, asked = [], set()
     for name in config["profile_order"]:
         if name in matched:
             continue
         for question in config["profiles"][name]["match"]["ask_classifier"]:
-            if question not in questions:
-                questions.append(question)
+            if question in asked:
+                continue
+            asked.add(question)
+            questions.append({
+                "question": question,
+                "profile": name,
+                "profile_description": config["profiles"][name]["description"],
+            })
     return questions
 
 
@@ -398,4 +437,11 @@ def _strings(value, where):
 def _positive(value, where):
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise ValueError(f"{where} must be a positive whole number")
+    return value
+
+
+def _boolean(value, where):
+    """A boolean, and nothing that reads as one: `"false"` is a typo, not a no."""
+    if not isinstance(value, bool):
+        raise ValueError(f"{where} must be true or false, not {value!r}")
     return value

@@ -80,16 +80,16 @@ def test_an_artifact_that_is_missing_or_too_big_is_no_output():
 
 
 def test_a_comment_the_app_did_not_write_is_not_adopted():
-    marker = "<!-- review-enforcer:decision -->"
+    marker = "<!-- review-shepherd:decision -->"
 
     def handler(path, params):
         return [
             {"id": 1, "user": {"login": "mallory"}, "body": marker},
-            {"id": 2, "user": {"login": "review-enforcer[bot]"}, "body": f"{marker} ours"},
+            {"id": 2, "user": {"login": "review-shepherd[bot]"}, "body": f"{marker} ours"},
         ]
 
     comment = github.find_comment(
-        FakeClient(handler), "o/r", 1, marker, "review-enforcer[bot]"
+        FakeClient(handler), "o/r", 1, marker, "review-shepherd[bot]"
     )
 
     assert comment["id"] == 2
@@ -99,12 +99,12 @@ def test_a_marker_with_no_app_comment_behind_it_is_no_comment():
     def handler(path, params):
         return [
             {"id": 1, "user": {"login": "mallory"},
-             "body": "<!-- review-enforcer:decision -->"}
+             "body": "<!-- review-shepherd:decision -->"}
         ]
 
     comment = github.find_comment(
-        FakeClient(handler), "o/r", 1, "<!-- review-enforcer:decision -->",
-        "review-enforcer[bot]",
+        FakeClient(handler), "o/r", 1, "<!-- review-shepherd:decision -->",
+        "review-shepherd[bot]",
     )
 
     assert comment is None
@@ -170,3 +170,29 @@ def test_setting_no_labels_only_removes_the_stale_ones():
     github.set_labels(client, "o/r", 1, [])
 
     assert [call[0] for call in client.calls] == ["GET", "DELETE"]
+
+
+def test_every_comment_is_read_not_only_the_recent_ones():
+    def handler(path, params):
+        assert path == "/repos/o/r/issues/1/comments"
+        if params["page"] > 3:
+            return []
+        return [{"id": params["page"] * 100 + index} for index in range(100)]
+
+    comments = github.issue_comments(FakeClient(handler), "o/r", 1)
+
+    # Three full pages: no limit drops the oldest comments, where a command that
+    # changed what CodeRabbit reviewed could hide.
+    assert len(comments) == 300
+    assert comments[0]["id"] == 100
+
+
+def test_a_trigger_is_posted_as_an_issue_comment():
+    client = RecordingClient([])
+
+    github.post_comment(client, "o/r", 1, "@coderabbitai review --with-config")
+
+    assert client.calls == [
+        ("POST", "/repos/o/r/issues/1/comments",
+         {"body": "@coderabbitai review --with-config"})
+    ]

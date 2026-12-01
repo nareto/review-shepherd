@@ -1,15 +1,16 @@
-# The review enforcer, unprivileged half.
+# The review shepherd, unprivileged half.
 #
 # This runs on every pull request with a read-only token and no App key. It works
 # out which profiles the pull request matches, asks the classifier the questions
 # that are still open, runs the profiles' test suites and, when the profiles ask
 # for one, an AI review. The findings are CodeRabbit's own reviews, which the
-# decision workflow reads from GitHub, or, with `ai_reviewer: chief`, `chief
-# review` driving Claude Code here. It never labels, promotes or posts a status:
+# decision workflow reads from GitHub after it has asked CodeRabbit for a review,
+# or, with `ai_reviewer: chief`, chief driving Claude Code here with the review
+# prompt from the base branch. It never labels, promotes or posts a status:
 # review-decide.yml does that, from the default branch, when this workflow
 # finishes.
 #
-# Copy to .github/workflows/review-check.yml, with .github/review-enforcer/ and
+# Copy to .github/workflows/review-check.yml, with .github/review-shepherd/ and
 # .github/review-profiles.yml, and .coderabbit.yaml at the repository root for
 # the default AI reviewer.
 name: review-check
@@ -24,9 +25,8 @@ on:
     types: [opened, synchronize, reopened, edited]
   pull_request_review:
     # CodeRabbit submits its review on this event, so this is what re-runs the
-    # enforcer once its verdict is in: the job below does nothing, and the
-    # decision workflow reads CodeRabbit's reviews for the head commit.
-    types: [submitted, dismissed]
+    # shepherd once its verdict is in: the job below does nothing, and the
+    # decision workflow reads CodeRabbit's reviews for the head commit.    types: [submitted, dismissed]
 
 # Nothing here writes to the repository, and no job holds more than the one key
 # it needs: the classifier's key for the classifier, the model key for the AI
@@ -64,17 +64,17 @@ jobs:
       classifier: ${{ steps.plan.outputs.classifier }}
       ai_reviewer: ${{ steps.plan.outputs.ai_reviewer }}
     steps:
-      # The base commit, not the pull request: profiles and enforcer code come
+      # The base commit, not the pull request: profiles and shepherd code come
       # from the branch the pull request wants to merge into.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
-      - name: Install the enforcer's one dependency
+      - name: Install the shepherd's one dependency
         run: |
-          python3 -m venv "$RUNNER_TEMP/enforcer"
-          "$RUNNER_TEMP/enforcer/bin/pip" install --quiet pyyaml==6.0.4
+          python3 -m venv "$RUNNER_TEMP/shepherd"
+          "$RUNNER_TEMP/shepherd/bin/pip" install --quiet pyyaml==6.0.4
 
       - name: Which profiles apply, and what is left to ask
         id: plan
@@ -83,7 +83,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          "$RUNNER_TEMP/enforcer/bin/python" .github/review-enforcer/enforcer.py plan
+          "$RUNNER_TEMP/shepherd/bin/python" .github/review-shepherd/shepherd.py plan
 
   # The classifier answers the profiles' `ask_classifier` questions, and an
   # answer can add a profile, which can require suites: so this runs before the
@@ -115,12 +115,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The enforcer, the profiles and the prompt come from the base branch, so a
+      # The shepherd, the profiles and the prompt come from the base branch, so a
       # pull request cannot rewrite the questions it is asked.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}
-          path: .review-enforcer-base
+          path: .review-shepherd-base
           fetch-depth: 1
           persist-credentials: false
 
@@ -133,11 +133,11 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: git diff "origin/$BASE_REF"...HEAD > diff.txt
 
-      - name: Install the enforcer's one dependency
+      - name: Install the shepherd's one dependency
         if: env.CLASSIFIER == 'jev'
         run: |
-          python3 -m venv "$RUNNER_TEMP/enforcer"
-          "$RUNNER_TEMP/enforcer/bin/pip" install --quiet pyyaml==6.0.4
+          python3 -m venv "$RUNNER_TEMP/shepherd"
+          "$RUNNER_TEMP/shepherd/bin/pip" install --quiet pyyaml==6.0.4
 
       # Jev's per-request context is 64k tokens. A pull request that does not fit
       # is not asked about: `classify` answers every question yes and records
@@ -151,9 +151,9 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          "$RUNNER_TEMP/enforcer/bin/python" \
-            .review-enforcer-base/.github/review-enforcer/enforcer.py classify \
-            --config .review-enforcer-base/.github/review-profiles.yml \
+          "$RUNNER_TEMP/shepherd/bin/python" \
+            .review-shepherd-base/.github/review-shepherd/shepherd.py classify \
+            --config .review-shepherd-base/.github/review-profiles.yml \
             --questions questions.json \
             --diff diff.txt \
             --output classifier.json
@@ -185,9 +185,10 @@ jobs:
           fi
 
       # The questions and the prompt come from the base branch, and the schema is
-      # built here because only the base branch knows the questions. The sandbox
-      # stays on: this reads untrusted pull request text with the key in the
-      # environment.
+      # built here because only the base branch knows the questions. Each
+      # question goes with the description of the profile that asks it. The
+      # sandbox stays on: this reads untrusted pull request text with the key in
+      # the environment.
       - name: Claude's answers
         id: claude
         if: env.CLASSIFIER == 'claude'
@@ -195,15 +196,16 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           jq -c '{type: "object", additionalProperties: false,
-                   required: .,
-                   properties: (map({(.): {type: "boolean"}}) | add)}' \
+                   required: [.[].question],
+                   properties: (map({(.question): {type: "boolean"}}) | add)}' \
             questions.json > answers-schema.json
           {
-            cat .review-enforcer-base/.github/review-enforcer/questions-prompt.md
+            cat .review-shepherd-base/.github/review-shepherd/questions-prompt.md
             echo
             echo "The questions, each answered true or false:"
             echo
-            jq -r '.[] | "- \(.)"' questions.json
+            jq -r '.[] | "- \(.question)\n  Asked by the `\(.profile)` profile: \(.profile_description)"' \
+              questions.json
           } > answers-prompt.md
           claude -p - \
             --model claude-sonnet-5-5 \
@@ -247,16 +249,18 @@ jobs:
       suites: ${{ steps.plan.outputs.suites }}
       ai_review: ${{ steps.plan.outputs.ai_review }}
       ai_reviewer: ${{ steps.plan.outputs.ai_reviewer }}
+      ai_review_after_tests: ${{ steps.plan.outputs.ai_review_after_tests }}
+      ai_review_context: ${{ steps.plan.outputs.ai_review_context }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
-      - name: Install the enforcer's one dependency
+      - name: Install the shepherd's one dependency
         run: |
-          python3 -m venv "$RUNNER_TEMP/enforcer"
-          "$RUNNER_TEMP/enforcer/bin/pip" install --quiet pyyaml==6.0.4
+          python3 -m venv "$RUNNER_TEMP/shepherd"
+          "$RUNNER_TEMP/shepherd/bin/pip" install --quiet pyyaml==6.0.4
 
       # A missing or unreadable artifact is no answers here, not a crash: the
       # decision workflow is what fails closed on the questions it needed.
@@ -274,146 +278,8 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          "$RUNNER_TEMP/enforcer/bin/python" .github/review-enforcer/enforcer.py plan \
+          "$RUNNER_TEMP/shepherd/bin/python" .github/review-shepherd/shepherd.py plan \
             --answers classified/classifier.json
-
-  ai-review:
-    needs: plan
-    if: >-
-      github.event_name == 'pull_request' &&
-      needs.plan.outputs.ai_review == 'true' &&
-      needs.plan.outputs.ai_reviewer == 'chief'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    # The reviewer reads the pull request, so this job holds the model key and
-    # nothing else. It cannot write to GitHub at all: its output is an artifact,
-    # and the decision workflow reads that as data. CodeRabbit needs no job here:
-    # it reviews the pull request itself and the decision workflow reads its
-    # reviews.
-    permissions:
-      contents: read
-    env:
-      # `chief review`'s default findings path.
-      FINDINGS: .chief/review/findings.yaml
-      # chief publishes no release binaries, so it is compiled from source and
-      # pinned to a commit: no moving branch decides what reviews a pull
-      # request. Bump this deliberately, together with the cache key below.
-      CHIEF_REV: 6a4e3af21b4dde79d9ea5b98d17ac6e265e7bea4
-    steps:
-      # The pull request's own code: this is what the reviewer reads.
-      - uses: actions/checkout@v7
-        with:
-          # The head commit, not GitHub's merge of it into the base: chief
-          # reviews `git merge-base origin/<base> HEAD` against the working
-          # tree, which is the change the pull request proposes.
-          ref: ${{ github.event.pull_request.head.sha }}
-          # Full history, so the merge base with the base branch resolves.
-          fetch-depth: 0
-          # The reviewer never needs a token; keep it out of .git/config.
-          persist-credentials: false
-
-      - name: Install Claude Code
-        run: npm install -g @anthropic-ai/claude-code
-
-      # Compiling chief takes a few minutes, and the pin does not change between
-      # runs: the binary is cached under the commit it was built from, so only a
-      # bump pays for the compile.
-      - name: Restore chief
-        id: chief
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/bin/chief
-          key: chief-${{ runner.os }}-${{ env.CHIEF_REV }}
-
-      - name: Install chief
-        if: steps.chief.outputs.cache-hit != 'true'
-        run: |
-          cargo install --locked chief --git https://github.com/nareto/chief \
-            --rev "$CHIEF_REV"
-
-      # Claude Code's sandbox needs bubblewrap and socat on Linux. Ubuntu
-      # 24.04's AppArmor policy stops bubblewrap from creating user namespaces,
-      # so this adds the bwrap profile from Claude Code's sandboxing docs
-      # (https://code.claude.com/docs/en/sandboxing).
-      - name: Set up Claude Code's sandbox
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap socat
-          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
-            sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
-          abi <abi/4.0>,
-          include <tunables/global>
-
-          profile bwrap /usr/bin/bwrap flags=(unconfined) {
-            userns,
-            include if exists <local/bwrap>
-          }
-          EOF
-            sudo systemctl reload apparmor
-          fi
-
-      # The P0-P3 grading is chief's: the agent only appends findings to a YAML
-      # file, and chief stops once a pass adds nothing. Only the model key is in
-      # the environment; no GitHub token.
-      # --agent-sandbox native keeps Claude Code's own sandbox on: edits are
-      # approved only inside the checkout, shell commands run sandboxed, and
-      # anything that would need an approval is refused. That limits what a
-      # prompt injection in the pull request can do with the key in the
-      # environment.
-      # --respect-limits false: usage-limit pacing reads subscription quotas,
-      # which an API key does not have.
-      - name: Review
-        id: review
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          chief review \
-            --agent claude \
-            --model claude-sonnet-5-5 \
-            --agent-sandbox native \
-            --base "origin/$BASE_REF" \
-            --max-loop-iterations 5 \
-            --respect-limits false
-
-      # chief's findings carry `why` where the enforcer reads `body`, and a
-      # missing findings file is a review that converged with nothing to report.
-      # A run that did not finish produces no findings.json, and nothing below
-      # uploads.
-      - name: The findings
-        id: findings
-        if: steps.review.outcome == 'success'
-        run: |
-          set -o pipefail
-          if [ -s "$FINDINGS" ]; then
-            yq -o=json '.findings // []' "$FINDINGS" \
-              | jq -c '[.[] | {severity, file, title, body: .why, line, suggestion}
-                        | with_entries(select(.value != null))]' > findings.json
-          else
-            echo '[]' > findings.json
-          fi
-          jq -e 'type == "array"' findings.json > /dev/null || {
-            echo "::error::could not read chief's findings from $FINDINGS"
-            exit 1
-          }
-          cat findings.json
-
-      # The enforcer reads one JSON file and `findings` is all of it: the
-      # profiles' questions belong to the classifier, not to the review.
-      - name: The AI review
-        id: output
-        if: steps.findings.outcome == 'success'
-        run: |
-          jq -c '{findings: .}' findings.json > ai-review.json
-          cat ai-review.json
-
-      - name: Upload the review
-        if: steps.output.outcome == 'success'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ai-review
-          path: ai-review.json
-          retention-days: 30
 
   tests:
     needs: plan
@@ -453,8 +319,9 @@ jobs:
           path: ${{ matrix.suite }}.txt
           retention-days: 30
 
-  # The only job whose name a ruleset could require, except that the enforcer
+  # The only job whose name a ruleset could require, except that the shepherd
   # posts a status instead: a skipped job reports success, a status does not lie.
+
   tests-done:
     needs: [plan, tests]
     if: always() && github.event_name == 'pull_request'
@@ -503,4 +370,379 @@ jobs:
           name: tests
           path: tests.json
           if-no-files-found: warn
+          retention-days: 30
+
+  # Two jobs, not one with a condition inside: `needs` is what makes a job
+  # wait, so the sequential review has to be a job that needs `tests-done`.
+  # Exactly one of them runs, and both upload the same `ai-review` artifact.
+  ai-review:
+    needs: plan
+    # `ai_review_after_tests: false`: the review runs alongside the tests.
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.plan.outputs.ai_review == 'true' &&
+      needs.plan.outputs.ai_reviewer == 'chief' &&
+      needs.plan.outputs.ai_review_after_tests != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # The reviewer reads the pull request, so this job holds the model key and
+    # nothing else. It cannot write to GitHub at all: its output is an artifact,
+    # and the decision workflow reads that as data. CodeRabbit needs no job here:
+    # the decision workflow asks it for a review itself.
+    permissions:
+      contents: read
+    env:
+      # The findings file `loop_file` watches: a pass that leaves it untouched is
+      # the end of the review.
+      FINDINGS: .chief/review/findings.yaml
+      # chief publishes no release binaries, so it is compiled from source and
+      # pinned to a commit: no moving branch decides what reviews a pull
+      # request. Bump this deliberately, together with the cache key below.
+      CHIEF_REV: 6a4e3af21b4dde79d9ea5b98d17ac6e265e7bea4
+    steps:
+      # The pull request's own code: this is what the reviewer reads.
+      - uses: actions/checkout@v7
+        with:
+          # The head commit, not GitHub's merge of it into the base: the review
+          # covers `git merge-base origin/<base> HEAD` against the working tree,
+          # which is the change the pull request proposes.
+          ref: ${{ github.event.pull_request.head.sha }}
+          # Full history, so the merge base with the base branch resolves.
+          fetch-depth: 0
+          # The reviewer never needs a token; keep it out of .git/config.
+          persist-credentials: false
+
+      # The review prompt, and only the prompt: the shepherd's code that runs
+      # here is the base branch's as well, so a pull request cannot rewrite what
+      # the reviewer is asked.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .review-shepherd-base
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+
+      # Compiling chief takes a few minutes, and the pin does not change between
+      # runs: the binary is cached under the commit it was built from, so only a
+      # bump pays for the compile.
+      - name: Restore chief
+        id: chief
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/chief
+          key: chief-${{ runner.os }}-${{ env.CHIEF_REV }}
+
+      - name: Install chief
+        if: steps.chief.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked chief --git https://github.com/nareto/chief \
+            --rev "$CHIEF_REV"
+
+      # Claude Code's sandbox needs bubblewrap and socat on Linux. Ubuntu
+      # 24.04's AppArmor policy stops bubblewrap from creating user namespaces,
+      # so this adds the bwrap profile from Claude Code's sandboxing docs
+      # (https://code.claude.com/docs/en/sandboxing).
+      - name: Set up Claude Code's sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
+            sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+            sudo systemctl reload apparmor
+          fi
+
+      - name: Install the shepherd's one dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/shepherd"
+          "$RUNNER_TEMP/shepherd/bin/pip" install --quiet pyyaml==6.0.4
+
+      # The context is the plan job's, from the base branch's profiles. The
+      # prompt is the base branch's copy, filled here: the pull request's copy is
+      # never read.
+      - name: Render the review prompt
+        env:
+          CONTEXT: ${{ needs.plan.outputs.ai_review_context }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          printf '%s\n' "$CONTEXT" > "$RUNNER_TEMP/ai-review-context.md"
+          merge_base=$(git merge-base "origin/$BASE_REF" HEAD)
+          "$RUNNER_TEMP/shepherd/bin/python" \
+            .review-shepherd-base/.github/review-shepherd/shepherd.py review-prompt \
+            --template .review-shepherd-base/.github/review-shepherd/review-prompt.md \
+            --context "$RUNNER_TEMP/ai-review-context.md" \
+            --base-ref "origin/$BASE_REF" \
+            --merge-base "$merge_base" \
+            --findings "$FINDINGS" \
+            --output "$RUNNER_TEMP/review-prompt.md"
+
+      # chief's generic loop, with the shepherd's prompt: `chief review` takes no
+      # context of its own. It is `loop_file` scoped to the findings file, so a
+      # pass that changes nothing is the end of the review, and one stable pass
+      # is enough, as it is for `chief review`.
+      # --agent-sandbox native keeps Claude Code's own sandbox on: edits are
+      # approved only inside the checkout, shell commands run sandboxed, and
+      # anything that would need an approval is refused. That limits what a
+      # prompt injection in the pull request can do with the key in the
+      # environment.
+      # --respect-limits false: usage-limit pacing reads subscription quotas,
+      # which an API key does not have.
+      # loop_file commits its result: the identity below is throwaway, nothing is
+      # ever pushed (no token: `persist-credentials: false`, `contents: read`),
+      # and no job reads the commit.
+      - name: Review
+        id: review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          git config user.name "review-shepherd"
+          git config user.email "review-shepherd@users.noreply.github.com"
+          # The base branch's copy of the prompt is a nested checkout: keep it
+          # out of the commit loop_file makes at the end.
+          printf '%s\n' .review-shepherd-base \
+            >> "$(git rev-parse --git-dir)/info/exclude"
+          chief --flow loop_file \
+            --file "$RUNNER_TEMP/review-prompt.md" \
+            --watch-only "$FINDINGS" \
+            --agent claude \
+            --model claude-sonnet-5-5 \
+            --agent-sandbox native \
+            --required-stable-iterations 1 \
+            --max-loop-iterations 5 \
+            --respect-limits false
+
+      # chief's findings carry `why` where the shepherd reads `body`, and a
+      # missing findings file is a review that converged with nothing to report.
+      # A run that did not finish produces no findings.json, and nothing below
+      # uploads.
+      - name: The findings
+        id: findings
+        if: steps.review.outcome == 'success'
+        run: |
+          set -o pipefail
+          if [ -s "$FINDINGS" ]; then
+            yq -o=json '.findings // []' "$FINDINGS" \
+              | jq -c '[.[] | {severity, file, title, body: .why, line, suggestion}
+                        | with_entries(select(.value != null))]' > findings.json
+          else
+            echo '[]' > findings.json
+          fi
+          jq -e 'type == "array"' findings.json > /dev/null || {
+            echo "::error::could not read chief's findings from $FINDINGS"
+            exit 1
+          }
+          cat findings.json
+
+      # The shepherd reads one JSON file and `findings` is all of it: the
+      # profiles' questions belong to the classifier, not to the review.
+      - name: The AI review
+        id: output
+        if: steps.findings.outcome == 'success'
+        run: |
+          jq -c '{findings: .}' findings.json > ai-review.json
+          cat ai-review.json
+
+      - name: Upload the review
+        if: steps.output.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ai-review
+          path: ai-review.json
+          retention-days: 30
+
+  ai-review-after-tests:
+    needs: [plan, tests-done]
+    # `ai_review_after_tests: true`, the default: no review of a commit whose
+    # suites did not pass. A failing suite already fails the decision.
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.plan.outputs.ai_review == 'true' &&
+      needs.plan.outputs.ai_reviewer == 'chief' &&
+      needs.plan.outputs.ai_review_after_tests == 'true' &&
+      needs.tests-done.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # The reviewer reads the pull request, so this job holds the model key and
+    # nothing else. It cannot write to GitHub at all: its output is an artifact,
+    # and the decision workflow reads that as data. CodeRabbit needs no job here:
+    # the decision workflow asks it for a review itself.
+    permissions:
+      contents: read
+    env:
+      # The findings file `loop_file` watches: a pass that leaves it untouched is
+      # the end of the review.
+      FINDINGS: .chief/review/findings.yaml
+      # chief publishes no release binaries, so it is compiled from source and
+      # pinned to a commit: no moving branch decides what reviews a pull
+      # request. Bump this deliberately, together with the cache key below.
+      CHIEF_REV: 6a4e3af21b4dde79d9ea5b98d17ac6e265e7bea4
+    steps:
+      # The pull request's own code: this is what the reviewer reads.
+      - uses: actions/checkout@v7
+        with:
+          # The head commit, not GitHub's merge of it into the base: the review
+          # covers `git merge-base origin/<base> HEAD` against the working tree,
+          # which is the change the pull request proposes.
+          ref: ${{ github.event.pull_request.head.sha }}
+          # Full history, so the merge base with the base branch resolves.
+          fetch-depth: 0
+          # The reviewer never needs a token; keep it out of .git/config.
+          persist-credentials: false
+
+      # The review prompt, and only the prompt: the shepherd's code that runs
+      # here is the base branch's as well, so a pull request cannot rewrite what
+      # the reviewer is asked.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .review-shepherd-base
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+
+      # Compiling chief takes a few minutes, and the pin does not change between
+      # runs: the binary is cached under the commit it was built from, so only a
+      # bump pays for the compile.
+      - name: Restore chief
+        id: chief
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/chief
+          key: chief-${{ runner.os }}-${{ env.CHIEF_REV }}
+
+      - name: Install chief
+        if: steps.chief.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked chief --git https://github.com/nareto/chief \
+            --rev "$CHIEF_REV"
+
+      # Claude Code's sandbox needs bubblewrap and socat on Linux. Ubuntu
+      # 24.04's AppArmor policy stops bubblewrap from creating user namespaces,
+      # so this adds the bwrap profile from Claude Code's sandboxing docs
+      # (https://code.claude.com/docs/en/sandboxing).
+      - name: Set up Claude Code's sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
+            sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+            sudo systemctl reload apparmor
+          fi
+
+      - name: Install the shepherd's one dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/shepherd"
+          "$RUNNER_TEMP/shepherd/bin/pip" install --quiet pyyaml==6.0.4
+
+      # The context is the plan job's, from the base branch's profiles. The
+      # prompt is the base branch's copy, filled here: the pull request's copy is
+      # never read.
+      - name: Render the review prompt
+        env:
+          CONTEXT: ${{ needs.plan.outputs.ai_review_context }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          printf '%s\n' "$CONTEXT" > "$RUNNER_TEMP/ai-review-context.md"
+          merge_base=$(git merge-base "origin/$BASE_REF" HEAD)
+          "$RUNNER_TEMP/shepherd/bin/python" \
+            .review-shepherd-base/.github/review-shepherd/shepherd.py review-prompt \
+            --template .review-shepherd-base/.github/review-shepherd/review-prompt.md \
+            --context "$RUNNER_TEMP/ai-review-context.md" \
+            --base-ref "origin/$BASE_REF" \
+            --merge-base "$merge_base" \
+            --findings "$FINDINGS" \
+            --output "$RUNNER_TEMP/review-prompt.md"
+
+      # chief's generic loop, with the shepherd's prompt: `chief review` takes no
+      # context of its own. It is `loop_file` scoped to the findings file, so a
+      # pass that changes nothing is the end of the review, and one stable pass
+      # is enough, as it is for `chief review`.
+      # --agent-sandbox native keeps Claude Code's own sandbox on: edits are
+      # approved only inside the checkout, shell commands run sandboxed, and
+      # anything that would need an approval is refused. That limits what a
+      # prompt injection in the pull request can do with the key in the
+      # environment.
+      # --respect-limits false: usage-limit pacing reads subscription quotas,
+      # which an API key does not have.
+      # loop_file commits its result: the identity below is throwaway, nothing is
+      # ever pushed (no token: `persist-credentials: false`, `contents: read`),
+      # and no job reads the commit.
+      - name: Review
+        id: review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          git config user.name "review-shepherd"
+          git config user.email "review-shepherd@users.noreply.github.com"
+          # The base branch's copy of the prompt is a nested checkout: keep it
+          # out of the commit loop_file makes at the end.
+          printf '%s\n' .review-shepherd-base \
+            >> "$(git rev-parse --git-dir)/info/exclude"
+          chief --flow loop_file \
+            --file "$RUNNER_TEMP/review-prompt.md" \
+            --watch-only "$FINDINGS" \
+            --agent claude \
+            --model claude-sonnet-5-5 \
+            --agent-sandbox native \
+            --required-stable-iterations 1 \
+            --max-loop-iterations 5 \
+            --respect-limits false
+
+      # chief's findings carry `why` where the shepherd reads `body`, and a
+      # missing findings file is a review that converged with nothing to report.
+      # A run that did not finish produces no findings.json, and nothing below
+      # uploads.
+      - name: The findings
+        id: findings
+        if: steps.review.outcome == 'success'
+        run: |
+          set -o pipefail
+          if [ -s "$FINDINGS" ]; then
+            yq -o=json '.findings // []' "$FINDINGS" \
+              | jq -c '[.[] | {severity, file, title, body: .why, line, suggestion}
+                        | with_entries(select(.value != null))]' > findings.json
+          else
+            echo '[]' > findings.json
+          fi
+          jq -e 'type == "array"' findings.json > /dev/null || {
+            echo "::error::could not read chief's findings from $FINDINGS"
+            exit 1
+          }
+          cat findings.json
+
+      # The shepherd reads one JSON file and `findings` is all of it: the
+      # profiles' questions belong to the classifier, not to the review.
+      - name: The AI review
+        id: output
+        if: steps.findings.outcome == 'success'
+        run: |
+          jq -c '{findings: .}' findings.json > ai-review.json
+          cat ai-review.json
+
+      - name: Upload the review
+        if: steps.output.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ai-review
+          path: ai-review.json
           retention-days: 30

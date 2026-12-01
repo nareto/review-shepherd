@@ -4,10 +4,21 @@ import urllib.error
 import classifier
 import pytest
 
+# The classifier reads each question with the profile that asks it, so one
+# instruction object per question is what a request carries.
 QUESTIONS = [
-    "Does this change who can move funds or sign transactions?",
-    "Does this change what a user sees or what they sign?",
+    {
+        "question": "Does this change who can move funds or sign transactions?",
+        "profile": "critical",
+        "profile_description": "Who can move funds or sign transactions.",
+    },
+    {
+        "question": "Does this change what a user sees or what they sign?",
+        "profile": "user-facing",
+        "profile_description": "What a user sees and what they sign.",
+    },
 ]
+FUNDS, USERS = (instruction["question"] for instruction in QUESTIONS)
 
 
 class FakeResponse:
@@ -90,6 +101,10 @@ def test_the_request_carries_the_state_and_every_question():
         "q0": {"type": "noul", "instructions": QUESTIONS[0]},
         "q1": {"type": "noul", "instructions": QUESTIONS[1]},
     }
+    # Each question carries the profile that asks it, so Jev can weigh the
+    # description with the question.
+    assert body["questions"]["q0"]["instructions"]["profile"] == "critical"
+    assert body["questions"]["q0"]["instructions"]["profile_description"]
     assert body["state"]["pull_request"]["title"] == "Add a withdrawal limit"
     assert body["state"]["pull_request"]["changed_files"] == ["contracts/Vault.sol"]
     assert body["state"]["pull_request"]["diff"] == "+ one line\n"
@@ -100,25 +115,25 @@ def test_the_request_carries_the_state_and_every_question():
 def test_the_answers_are_keyed_by_question_text():
     result = ask(FakeOpener(an_answer(0.1, 0.9)))
 
-    assert result["answers"] == {QUESTIONS[0]: False, QUESTIONS[1]: True}
-    assert result["probabilities"] == {QUESTIONS[0]: 0.1, QUESTIONS[1]: 0.9}
+    assert result["answers"] == {FUNDS: False, USERS: True}
+    assert result["probabilities"] == {FUNDS: 0.1, USERS: 0.9}
     assert result["model"] == "jev-1.14.0"
     assert result["assumed_yes"] is False
 
 
 def test_the_threshold_is_inclusive():
     at_the_threshold = ask(FakeOpener(an_answer(0.3, 0.3)), threshold=0.3)
-    assert at_the_threshold["answers"] == {QUESTIONS[0]: True, QUESTIONS[1]: True}
+    assert at_the_threshold["answers"] == {FUNDS: True, USERS: True}
 
     just_below = ask(FakeOpener(an_answer(0.29, 0.29)), threshold=0.3)
-    assert just_below["answers"] == {QUESTIONS[0]: False, QUESTIONS[1]: False}
+    assert just_below["answers"] == {FUNDS: False, USERS: False}
 
     above = ask(FakeOpener(an_answer(0.71, 0.71)), threshold=0.7)
-    assert above["answers"] == {QUESTIONS[0]: True, QUESTIONS[1]: True}
+    assert above["answers"] == {FUNDS: True, USERS: True}
 
     below_a_raised_threshold = ask(FakeOpener(an_answer(0.7, 0.7)), threshold=0.71)
     assert below_a_raised_threshold["answers"] == {
-        QUESTIONS[0]: False, QUESTIONS[1]: False
+        FUNDS: False, USERS: False
     }
 
 
@@ -167,7 +182,7 @@ def test_an_oversized_diff_is_every_question_yes_without_calling():
     result = ask(opener, state=state)
 
     assert opener.requests == []
-    assert result["answers"] == {QUESTIONS[0]: True, QUESTIONS[1]: True}
+    assert result["answers"] == {FUNDS: True, USERS: True}
     assert result["assumed_yes"] is True
     assert result["model"] == classifier.JEV_MODEL
 
@@ -181,7 +196,7 @@ def test_an_oversized_state_is_every_question_yes_without_calling():
     result = ask(opener, state=state)
 
     assert opener.requests == []
-    assert result["answers"] == {QUESTIONS[0]: True, QUESTIONS[1]: True}
+    assert result["answers"] == {FUNDS: True, USERS: True}
     assert result["assumed_yes"] is True
 
 

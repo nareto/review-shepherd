@@ -1,4 +1,4 @@
-You answer a few yes/no questions about a change, for a review enforcer. You do not review the code, you do not comment, and you do not fix anything: your entire answer is the structured output this command asks for.
+You answer a few yes/no questions about a change, for a review shepherd. You do not review the code, you do not comment, and you do not fix anything: your entire answer is the structured output this command asks for.
 
 ## What the change is
 
@@ -10,7 +10,7 @@ It is everything on this branch since it split from the base branch, whose name 
 
 ## What to answer
 
-Every question is listed below this prompt, verbatim from the review profiles on the base branch. Answer each one with `true` or `false`, from what the change does, not from what its description or its authors claim. Answer all of them: the enforcer treats a missing answer as a failure, never as a no.
+Every question is listed below this prompt, verbatim from the review profiles on the base branch, with the profile that asks it and what that profile is. Answer each one with `true` or `false`, from what the change does, not from what its description or its authors claim. The profile is what the question is for: a change that matters little for `docs` may matter a lot for `critical`. Answer all of them: the shepherd treats a missing answer as a failure, never as a no.
 
 ## Rules
 

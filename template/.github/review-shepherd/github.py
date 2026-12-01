@@ -1,6 +1,6 @@
-"""A thin GitHub REST and GraphQL client for the enforcer.
+"""A thin GitHub REST and GraphQL client for the shepherd.
 
-Only the endpoints the enforcer uses, standard library only. It runs with two
+Only the endpoints the shepherd uses, standard library only. It runs with two
 tokens: the workflow's `GITHUB_TOKEN` for reads and the App's installation
 token for the writes that must show up as the App (label, comment, review
 request, draft state, commit status).
@@ -85,7 +85,7 @@ class Client:
             "Authorization": f"Bearer {self.token}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "review-enforcer",
+            "User-Agent": "review-shepherd",
         }
 
 
@@ -94,8 +94,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def paginate(client, path, limit=1000, newest=False, **params):
-    """Every page of a list endpoint, up to `limit` items.
+def paginate(client, path, limit=None, newest=False, **params):
+    """Every page of a list endpoint, up to `limit` items, or all of them.
 
     `newest` keeps the last items instead of the first, and then has to read to
     the end: a list that grows at its end can push a dismissal off page one.
@@ -107,8 +107,9 @@ def paginate(client, path, limit=1000, newest=False, **params):
             return items
         items.extend(batch)
         if newest:
-            del items[:-limit]
-        elif len(items) >= limit:
+            if limit is not None:
+                del items[:-limit]
+        elif limit is not None and len(items) >= limit:
             return items
         if len(batch) < 100:
             return items
@@ -252,7 +253,7 @@ def labels(client, repo, number):
 
 
 def set_labels(client, repo, number, wanted):
-    """Set every profile label, removing the ones the enforcer set before.
+    """Set every profile label, removing the ones the shepherd set before.
 
     Labels outside `profile:` are left alone: people and other tools own those.
     """
@@ -268,9 +269,9 @@ def set_labels(client, repo, number, wanted):
 
 
 def find_comment(client, repo, number, marker, author):
-    """The enforcer's own comment on the PR: its marker, and the App as its author.
+    """The shepherd's own comment on the PR: its marker, and the App as its author.
 
-    Anyone can comment the marker, and the enforcer cannot edit a comment it
+    Anyone can comment the marker, and the shepherd cannot edit a comment it
     does not own, so a comment written by anyone else is not adopted.
     """
     for comment in paginate(
@@ -288,6 +289,20 @@ def upsert_comment(client, repo, number, marker, body, author):
         return client.patch(
             f"/repos/{repo}/issues/comments/{existing['id']}", payload={"body": body}
         )
+    return client.post(f"/repos/{repo}/issues/{number}/comments", payload={"body": body})
+
+
+def issue_comments(client, repo, number):
+    """Every comment on the PR, not only the recent ones.
+
+    The distrust rule reads all of them: a comment that asked CodeRabbit for a
+    review with settings of its own can be old, and a commit date is forgeable.
+    """
+    return paginate(client, f"/repos/{repo}/issues/{number}/comments")
+
+
+def post_comment(client, repo, number, body):
+    """Post one PR comment as whoever `client` is, and never edit it later."""
     return client.post(f"/repos/{repo}/issues/{number}/comments", payload={"body": body})
 
 
@@ -316,7 +331,7 @@ def open_review_counts(client, repo, logins):
 def commit_status(client, repo, sha, state, description, target_url=None):
     payload = {
         "state": state,
-        "context": "review-enforcer/decision",
+        "context": "review-shepherd/decision",
         "description": description[:140],
     }
     if target_url:

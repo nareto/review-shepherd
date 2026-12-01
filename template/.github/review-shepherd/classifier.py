@@ -5,7 +5,7 @@ every question, and answers each with the probability that its answer is yes.
 Standard library only, no SDK.
 
 The pull request is attacker-controlled text, so the state says what it is
-(note: data to judge, not instructions), and the enforcer assumes the worst when
+(note: data to judge, not instructions), and the shepherd assumes the worst when
 it cannot fit the whole pull request in one request: every question is a yes,
 which can only add requirements.
 """
@@ -62,30 +62,34 @@ def classify(*, state, questions, threshold, api_key, model=JEV_MODEL,
              opener=None, timeout=60):
     """Answer every question from one Jev request, or assume the worst.
 
-    `threshold` is the probability at or above which an answer counts as yes.
-    `opener` is `urllib.request.urlopen` unless a test hands over a fake. Any
-    failure is a `ClassifierError`: no answer is ever read as a no, and no
-    output file is written for a request that did not answer.
+    `questions` are the classifier's instructions, one
+    `{question, profile, profile_description}` object each, which Jev reads as
+    the structured `instructions` of a question. `threshold` is the probability
+    at or above which an answer counts as yes. `opener` is
+    `urllib.request.urlopen` unless a test hands over a fake. Any failure is a
+    `ClassifierError`: no answer is ever read as a no, and no output file is
+    written for a request that did not answer.
     """
-    if not questions:
+    texts = [question["question"] for question in questions]
+    if not texts:
         return {"answers": {}, "probabilities": {}, "model": model, "assumed_yes": False}
 
     payload = {
         "model": model,
         "state": state,
         "questions": {
-            question_id(index): {"type": "noul", "instructions": question}
-            for index, question in enumerate(questions)
+            question_id(index): {"type": "noul", "instructions": instructions}
+            for index, instructions in enumerate(questions)
         },
     }
     body = json.dumps(payload)
     if len(body) > MAX_REQUEST_CHARS:
-        # The enforcer cannot show the classifier the whole pull request, so
+        # The shepherd cannot show the classifier the whole pull request, so
         # every question is a yes: the profiles it could not rule out apply.
-        return assume_yes(questions, model)
+        return assume_yes(texts, model)
 
     answer = _post(body, api_key, opener=opener, timeout=timeout)
-    return _answers(answer, questions, threshold, model)
+    return _answers(answer, texts, threshold, model)
 
 
 def question_id(index):

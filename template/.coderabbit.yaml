@@ -1,11 +1,14 @@
-# CodeRabbit's settings, for the enforcer's default AI reviewer.
+# CodeRabbit's settings, for the shepherd's default AI reviewer.
 #
-# Copy to `.coderabbit.yaml` at the repository root. A pull request stays a
-# draft until the enforcer promotes it, so auto_review.drafts is what gets an
-# unreviewed draft reviewed; automatic approvals are what turns CodeRabbit into a
-# verdict: it requests changes while something blocks, and approves the commit it
-# reviewed once nothing does. The enforcer reads that approval, not CodeRabbit's
-# check.
+# Copy to `.coderabbit.yaml` at the repository root. The shepherd asks CodeRabbit
+# for a review itself, once per head commit, with a comment that carries the
+# review context: so automatic reviews are off, and no review starts that the
+# shepherd did not ask for. A pull request stays a draft until the shepherd
+# promotes it, so drafts is what lets a review of an unreviewed draft happen.
+#
+# Automatic approvals are what turns CodeRabbit into a verdict: it requests
+# changes while something blocks, and approves the commit it reviewed once
+# nothing does. The shepherd reads that approval, not CodeRabbit's check.
 #
 # `.coderabbit.yaml` is in the `critical` profile, and the repository setting
 # "Configuration source" belongs on the default branch: by default CodeRabbit
@@ -13,8 +16,15 @@
 # and a pull request could loosen its own review.
 reviews:
   auto_review:
-    drafts: true                   # CodeRabbit skips draft PRs by default; the enforcer opens every PR as a draft
+    enabled: false                 # only the shepherd's comment starts a review
+    drafts: true                   # CodeRabbit skips draft PRs by default; the shepherd opens every PR as a draft
   auto_approvals:
     enabled: true                  # request changes on blocking findings, approve the reviewed commit once fixed
     min_blocking_severity: major   # block on Major and Critical findings
     allow_author_approval: false   # authors cannot "@coderabbitai approve" their own PR
+    # With a risk limit set, CodeRabbit approves only a commit that has a
+    # merge-risk rating, so a review that skipped every file, for example through
+    # a per-review override, has nothing to approve and cannot pass for "nothing
+    # found". A per-review override cannot change risk limits. Merge risk needs
+    # CodeRabbit's Essentials plan or above, the same as automatic approvals.
+    max_merge_risk: critical

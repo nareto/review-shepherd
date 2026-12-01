@@ -22,6 +22,8 @@ def outcome(requirements=None, **overrides):
         "head_sha": "head",
         "rounds": 0,
         "max_ai_review_rounds": 3,
+        "ai_review_after_tests": False,
+        "ai_review_untrusted": (),
     }
     kwargs.update(overrides)
     return evaluate.evaluate(**kwargs)
@@ -282,12 +284,30 @@ def test_an_ai_review_with_nothing_blocking_promotes_the_draft():
     assert result["promote"] is True
 
 
-def test_a_missing_ai_review_leaves_the_draft_alone():
-    for reviewer in ("chief", "coderabbit"):
-        result = outcome(requirement(ai_review=True), ai_reviewer=reviewer)
+def test_a_missing_chief_output_leaves_the_draft_alone():
+    result = outcome(requirement(ai_review=True), ai_reviewer="chief")
 
-        assert result["ai_review_state"] == "missing"
-        assert result["promote"] is False
+    assert result["ai_review_state"] == "missing"
+    assert result["promote"] is False
+    assert any("output is missing" in failure for failure in result["failures"])
+
+
+def test_coderabbit_needs_no_artifact_only_its_review_of_the_head_commit():
+    # The artifact carries chief's findings and nothing else: with CodeRabbit the
+    # verdict is its own review, so an absent one is a wait, not a failure.
+    waiting = outcome(requirement(ai_review=True), ai_reviewer="coderabbit")
+    assert waiting["ai_review_state"] == "waiting"
+    assert waiting["failures"] == []
+
+    approved = outcome(
+        requirement(ai_review=True),
+        ai_reviewer="coderabbit",
+        ai_review=None,
+        reviews=[a_coderabbit("APPROVED")],
+    )
+    assert approved["ai_review_state"] == "clear"
+    assert approved["state"] == "success"
+    assert approved["promote"] is True
 
 
 def test_coderabbit_waiting_for_this_commit_leaves_the_draft_alone():
@@ -376,3 +396,69 @@ def test_coderabbit_mode_ignores_the_artifacts_findings():
 
     assert result["state"] == "success"
     assert result["promote"] is True
+
+
+def test_the_review_waits_for_tests_it_follows():
+    result = outcome(
+        requirement(checks=["unit"], ai_review=True),
+        tests={"unit": "failure"},
+        ai_review_after_tests=True,
+    )
+
+    assert result["ai_review_state"] == "waiting-for-tests"
+    assert result["promote"] is False
+    # The failing suite is the failure; a review that was never asked for is not
+    # a second one.
+    assert result["state"] == "failure"
+    assert [failure for failure in result["failures"] if "AI review" in failure] == []
+
+
+def test_the_review_waits_for_a_suite_that_never_ran():
+    result = outcome(
+        requirement(checks=["unit"], ai_review=True), tests=None, ai_review_after_tests=True
+    )
+
+    assert result["ai_review_state"] == "waiting-for-tests"
+    assert any("did not run" in failure for failure in result["failures"])
+
+
+def test_a_review_beside_the_tests_still_fails_closed_on_a_missing_one():
+    result = outcome(requirement(checks=["unit"], ai_review=True), tests={"unit": "failure"})
+
+    assert result["ai_review_state"] == "missing"
+    assert any("output is missing" in failure for failure in result["failures"])
+
+
+def test_no_required_suite_means_no_waiting():
+    result = outcome(requirement(ai_review=True), tests={}, ai_review_after_tests=True)
+
+    assert result["ai_review_state"] == "missing"
+    assert result["state"] == "failure"
+
+
+def test_an_untrusted_coderabbit_verdict_keeps_the_pull_request_pending():
+    result = outcome(
+        requirement(ai_review=True),
+        ai_reviewer="coderabbit",
+        ai_review={"findings": []},
+        reviews=[a_coderabbit("APPROVED")],
+        ai_review_untrusted=["a comment asks CodeRabbit for a review with `--with-config`"],
+    )
+
+    assert result["state"] == "pending"
+    assert result["ai_review_state"] == "untrusted"
+    assert result["promote"] is False
+    assert result["blocking"] == []
+    assert any("not trusted" in reason for reason in result["pending"])
+    assert any("delete that comment or block" in reason for reason in result["pending"])
+
+
+def test_an_untrusted_verdict_matters_only_when_a_profile_asks_for_a_review():
+    result = outcome(
+        requirement(ai_review=False),
+        ai_reviewer="coderabbit",
+        ai_review_untrusted=["a comment asks CodeRabbit for a review with `--with-config`"],
+    )
+
+    assert result["state"] == "success"
+    assert result["ai_review_state"] == "not-required"

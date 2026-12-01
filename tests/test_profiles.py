@@ -222,6 +222,11 @@ def questions_for(config, changed_files, new_to_the_code=False, files_truncated=
     )
 
 
+def asked(config, changed_files, **facts):
+    """The question texts the classifier is asked, in order."""
+    return [item["question"] for item in questions_for(config, changed_files, **facts)]
+
+
 def test_a_truncated_file_list_asks_no_questions(config):
     # Every profile already matches, so nothing is left to ask.
     assert questions_for(config, ["scripts/deploy.sh"], files_truncated=True) == []
@@ -237,11 +242,22 @@ def test_no_questions_when_every_question_bearing_profile_matched(config):
 
 
 def test_only_the_unmatched_profiles_questions_are_asked(config):
-    assert questions_for(config, ["contracts/Vault.sol"]) == [USERS]
+    assert asked(config, ["contracts/Vault.sol"]) == [USERS]
+
+
+def test_a_question_carries_the_description_of_the_profile_that_asks_it(config):
+    assert questions_for(config, ["contracts/Vault.sol"]) == [{
+        "question": USERS,
+        "profile": "user-facing",
+        "profile_description": (
+            "What a user sees and what they sign: the web app, the wallet and the "
+            "mobile app."
+        ),
+    }]
 
 
 def test_a_pull_request_with_no_fact_at_all_asks_every_question(config):
-    assert questions_for(config, ["scripts/deploy.sh"]) == [FUNDS, USERS]
+    assert asked(config, ["scripts/deploy.sh"]) == [FUNDS, USERS]
 
 
 def test_a_question_asked_by_two_profiles_is_asked_once():
@@ -261,20 +277,20 @@ profiles:
 """
     )
 
-    assert questions_for(config, ["c/file.txt"]) == ["Is this risky?"]
+    assert asked(config, ["c/file.txt"]) == ["Is this risky?"]
 
 
 def test_a_matched_skip_classifier_profile_means_no_call(config):
     # The docs profile says documentation is never worth a model's reading, and
     # its match is `every_file_in`, so it can only switch off a docs-only PR.
     assert config["profiles"]["docs"]["skip_classifier"] is True
-    assert questions_for(config, ["docs/setup.md"]) == []
+    assert asked(config, ["docs/setup.md"]) == []
 
 
 def test_a_skip_classifier_profile_that_did_not_match_asks_nothing(config):
     # A mixed PR does not match `docs`, so its skip_classifier does not apply and
     # the other profiles' questions are asked as usual.
-    assert questions_for(config, ["docs/setup.md", "scripts/deploy.sh"]) == [FUNDS, USERS]
+    assert asked(config, ["docs/setup.md", "scripts/deploy.sh"]) == [FUNDS, USERS]
 
 
 @pytest.mark.parametrize(
@@ -371,6 +387,7 @@ profiles:
 
     assert config["mode"] == "shadow"
     assert config["ai_reviewer"] == "coderabbit"
+    assert config["ai_review_after_tests"] is True
     assert config["classifier"] == "jev"
     assert config["classifier_threshold"] == 0.3
     assert config["history_months"] == 12
@@ -517,5 +534,68 @@ profiles:
   standard:
     match: {default: true}
     require: {checks: ["make test"]}
+"""
+        )
+
+
+def test_every_profile_in_the_template_says_what_it_costs(config):
+    for name, profile in config["profiles"].items():
+        assert profile["description"], name
+        assert profile["bug_cost"], name
+        assert profile["blocks_merge"], name
+
+
+def test_a_profile_without_prose_has_none():
+    config = profiles.load(
+        """
+suites: {unit: make test}
+profiles:
+  standard:
+    match: {default: true}
+    require: {checks: [unit]}
+"""
+    )
+
+    assert config["profiles"]["standard"]["description"] == ""
+    assert config["profiles"]["standard"]["bug_cost"] == ""
+    assert config["profiles"]["standard"]["blocks_merge"] == ""
+
+
+@pytest.mark.parametrize("key", ["description", "bug_cost", "blocks_merge"])
+def test_prose_that_is_not_a_string_is_rejected(key):
+    with pytest.raises(ValueError, match=f"profile 'a''s {key} must be a string"):
+        profiles.load(
+            f"""
+suites: {{unit: make test}}
+profiles:
+  a:
+    {key}: [a list]
+    match: {{default: true}}
+    require: {{checks: [unit]}}
+"""
+        )
+
+
+def test_the_review_can_run_after_the_tests_or_beside_them(template_text):
+    beside = profiles.load(
+        template_text.replace("ai_review_after_tests: true", "ai_review_after_tests: false")
+    )
+
+    assert beside["ai_review_after_tests"] is False
+
+
+# `false` and `no` are YAML booleans and are honestly accepted; a quoted one, a
+# number and a list are not, and a typo must never read as the default.
+@pytest.mark.parametrize("value", ["'false'", "'yes'", "0", "[]"])
+def test_a_review_order_that_is_not_a_boolean_is_rejected(value):
+    with pytest.raises(ValueError, match="ai_review_after_tests must be true or false"):
+        profiles.load(
+            f"""
+ai_review_after_tests: {value}
+suites: {{unit: make test}}
+profiles:
+  standard:
+    match: {{default: true}}
+    require: {{checks: [unit]}}
 """
         )
