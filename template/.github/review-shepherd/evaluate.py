@@ -107,6 +107,10 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
             f"{', '.join(asking)} requested changes; push a new commit and it goes "
             "through the AI review again"
         )
+        # The status must not read as mergeable while a person asks for changes:
+        # the draft state alone would leave a green mark on a commit someone
+        # rejected.
+        pending.append(f"changes requested by {', '.join(asking)}")
 
     if failures:
         state = "failure"

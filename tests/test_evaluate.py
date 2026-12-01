@@ -538,8 +538,10 @@ def test_a_persons_change_request_demotes_the_pull_request():
     assert result["draft_reasons"] == [
         "bob requested changes; push a new commit and it goes through the AI review again"
     ]
-    # GitHub does not merge a draft, so the status itself is unchanged.
-    assert result["state"] == "success"
+    # The status stays pending too: a green mark on a rejected commit would read
+    # as mergeable the moment someone marks the PR ready by hand.
+    assert result["state"] == "pending"
+    assert "changes requested by bob" in result["pending"]
 
 
 def test_a_change_request_on_an_older_commit_no_longer_holds():
