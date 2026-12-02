@@ -24,8 +24,8 @@ CODERABBIT_CHANGES_REQUESTED = {
 }
 
 
-def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team_members,
-             author, head_sha, rounds=0, max_ai_review_rounds=3,
+def evaluate(*, dry_run=False, requirements, ai_review, ai_reviewer, tests, reviews,
+             team_members, author, head_sha, rounds=0, max_ai_review_rounds=3,
              knows_the_code=frozenset(), anyone_knows_the_code=True,
              ai_review_after_tests=False,
              ai_review_untrusted=(), ai_review_skipped=None):
@@ -49,7 +49,8 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
 
     The result also carries the draft rules: `promote` says a draft may become
     ready, `demote` says a ready pull request belongs back in draft, and
-    `draft_reasons` names, in plain words, every rule that holds.
+    `draft_reasons` names, in plain words, every rule that holds. `dry_run` is a
+    shepherd that reports all of that and acts on none of it.
     """
     failures, pending, notes = [], [], []
 
@@ -117,21 +118,28 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
             f"{', '.join(waived)} counts any member"
         )
 
-    # The draft rules: a pull request is ready for people only once the shepherd
-    # has cleared the commit, and only while nobody has asked for changes. A
-    # person's change request on the head commit holds until a new commit or a
-    # later review; one on an older commit no longer does.
+    # The draft rules: a pull request is ready for people only once the tests on
+    # its commit passed and the shepherd has cleared it, and only while nobody
+    # has asked for changes. A person's change request on the head commit holds
+    # until a new commit or a later review; one on an older commit no longer
+    # does. The tests are a draft reason of their own: without them a comment
+    # would ask for reviewers on a commit that does not build.
     changes = change_requests(reviews, author)
     asking = sorted(
         login for login, change in changes.items() if change.get("commit_id") == head_sha
     )
     rounds_exhausted = bool(blocking) and rounds >= max_ai_review_rounds
     draft_reasons = []
+    if requirements["checks"] and not tests_passed:
+        draft_reasons.append("the tests haven't passed on this commit")
     if (
         requirements["ai_review"]
         and ai_state not in ("clear", "skipped")
+        and ai_state != "waiting-for-tests"
         and not rounds_exhausted
     ):
+        # A review that waits for the tests says nothing the tests reason has not
+        # already said.
         draft_reasons.append("the AI review hasn't cleared this commit yet")
     if asking:
         draft_reasons.append(
@@ -148,8 +156,7 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
     elif blocking and rounds >= max_ai_review_rounds:
         state = "pending"
         notes.append(
-            f"{rounds} round(s) of AI review with blocking findings: a person "
-            "must take over"
+            f"the AI review blocked {rounds} commits in a row: a person must take over"
         )
     elif blocking:
         state = "failure"
@@ -167,21 +174,22 @@ def evaluate(*, mode, requirements, ai_review, ai_reviewer, tests, reviews, team
         "failures": failures,
         "pending": pending,
         "reasons": failures + pending + notes,
-        # A draft goes to people once the AI review has nothing blocking to say,
-        # and also when the round cap sends it there or a person waived the
-        # review. A review that is missing or still running is neither:
-        # promoting on it pings code owners about code the shepherd has not
-        # finished looking at. A change request from a person keeps it a draft
-        # until a new commit takes the request off this one.
-        "promote": (
-            ai_state in ("not-required", "clear", "skipped") or rounds_exhausted
-        ) and not asking,
+        # A draft goes to people once the tests on its commit passed and the AI
+        # review has nothing blocking to say, and also when the round cap sends
+        # it there or a person waived the review. A review that is missing or
+        # still running is neither: promoting on it pings code owners about code
+        # the shepherd has not finished looking at. A change request from a person
+        # keeps it a draft until a new commit takes the request off this one.
+        "promote": tests_passed
+        and (ai_state in ("not-required", "clear", "skipped") or rounds_exhausted)
+        and not asking,
         "demote": bool(draft_reasons),
         "draft_reasons": draft_reasons,
+        "rounds_exhausted": rounds_exhausted,
         "approvals": approvals,
     }
-    if mode == "shadow":
-        # Shadow mode reports what it sees in its comment and blocks nothing.
+    if dry_run:
+        # A dry run reports what it sees in its comment and blocks nothing.
         result["state"] = "success"
         result["promote"] = False
         result["demote"] = False

@@ -88,9 +88,10 @@
 # when they have no commit in any changed file's folder within
 # `history_months`. Nothing else makes an author new.
 
-# shadow: label and comment on every PR, block nothing.
-# enforce: post the required status, promote drafts, ask reviewers.
-mode: shadow
+# true: a dry run. The shepherd labels every PR and comments what it would
+# require, and changes nothing else: no draft moves, no review requests, and its
+# status is always green.
+dry_run: false
 
 # Who writes the AI review's findings: `coderabbit` (the default) reads
 # CodeRabbit's own approvals and change requests, `chief` runs chief in the
@@ -152,7 +153,8 @@ profiles:
         - .github/**
         - .coderabbit.yaml
       ask_classifier:
-        - Does this change who can move funds or sign transactions?
+        - Does this change who can move funds?
+        - Does this change who can sign transactions?
     require:
       checks: [unit, invariants, fuzz, mutation-on-diff]
       ai_review: true
@@ -173,7 +175,8 @@ profiles:
         - wallet/**
         - mobile/**
       ask_classifier:
-        - Does this change what a user sees or what they sign?
+        - Does this change what a user sees?
+        - Does this change what a user is asked to sign?
     require:
       checks: [unit, e2e-main-journeys]
       ai_review: true

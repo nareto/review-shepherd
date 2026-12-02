@@ -4,8 +4,10 @@ Pure logic: no network, no files. `load` validates one YAML document.
 `matched_by_facts` and `classifier_questions` decide, without any model, which
 profiles a pull request already matches and which questions the classifier has
 left to answer. `compose` turns the facts about one pull request into one
-requirement set and one label per matched profile. The shepherd reads the file
-from the base branch, never from the pull request.
+requirement set and one label per matched profile. `match_reasons` says in plain
+words why one profile is in that set, and `rules` writes one profile's rules back
+as plain data, which is what the AI review is told about them. The shepherd reads
+the file from the base branch, never from the pull request.
 """
 from __future__ import annotations
 
@@ -14,7 +16,6 @@ from functools import lru_cache
 
 import yaml
 
-MODES = ("shadow", "enforce")
 # Who writes the AI review's findings: CodeRabbit's own GitHub reviews, or
 # chief in the unprivileged workflow. Unset means CodeRabbit.
 CODERABBIT = "coderabbit"
@@ -33,7 +34,7 @@ DEFAULT_CLASSIFIER = JEV
 # anything that is not a clear no counts as yes.
 DEFAULT_CLASSIFIER_THRESHOLD = 0.3
 TOP_LEVEL = {
-    "mode",
+    "dry_run",
     "ai_reviewer",
     "ai_review_after_tests",
     "classifier",
@@ -73,9 +74,7 @@ def load(text):
         raise ValueError("the profiles file must be a YAML mapping")
 
     _only_keys(data, TOP_LEVEL, "the profiles file")
-    mode = data.get("mode", "shadow")
-    if mode not in MODES:
-        raise ValueError(f"mode must be one of {', '.join(MODES)}, not {mode!r}")
+    dry_run = _boolean(data.get("dry_run", False), "dry_run")
     ai_reviewer = data.get("ai_reviewer", DEFAULT_AI_REVIEWER)
     if ai_reviewer not in AI_REVIEWERS:
         raise ValueError(
@@ -124,7 +123,7 @@ def load(text):
         raise ValueError("everyone_needs_a_person needs a fallback_team to ask")
 
     config = {
-        "mode": mode,
+        "dry_run": dry_run,
         "ai_reviewer": ai_reviewer,
         "ai_review_after_tests": ai_review_after_tests,
         "classifier": classifier,
@@ -397,16 +396,109 @@ def _merge(into, require):
         )
 
 
+def match_reasons(config, name, *, changed_files, answers=None, files_truncated=False):
+    """Why one profile is in the set a pull request matched, in plain words.
+
+    The facts are the ones `matched_by_facts` and `compose` use, so every reason
+    names something that happened: a truncated file list matches every profile, a
+    glob, a question the classifier answered yes, and the default profile is the
+    floor for a pull request that no other profile matched. A reason a reader
+    cannot check against the change is worse than none, so nothing else is said.
+    """
+    if files_truncated:
+        return ["the changed file list was truncated, so every profile applies"]
+    match = config["profiles"][name]["match"]
+    answers = answers or {}
+    reasons = []
+    if _matches_a_path(match["any_file_in"], changed_files):
+        reasons.append("a changed file is under one of its paths")
+    if _matches_every_path(match["every_file_in"], changed_files):
+        reasons.append("every changed file is under its paths")
+    reasons += [
+        f'the classifier answered yes to "{question}"'
+        for question in match["ask_classifier"]
+        if answers.get(question) is True
+    ]
+    if match["default"] and not _other_profile_matched(config, changed_files):
+        reasons.append("no profile matched by its paths, so the default applies")
+    return reasons
+
+
+def rules(profile):
+    """One profile's `match` and `require`, as plain data a reader can trust.
+
+    The normalized profile with everything empty or default left out, so what is
+    written is what the profile asks for: no empty glob list, no
+    `knows_the_code: false`, no `if_author_is_new` block that asks for nothing.
+    """
+    match = {"default": True} if profile["match"]["default"] else {}
+    for key in ("any_file_in", "every_file_in", "ask_classifier"):
+        if profile["match"][key]:
+            match[key] = list(profile["match"][key])
+    require = _require_rules(profile["require"])
+    if _asks_for_anything(profile["require"]["if_author_is_new"]):
+        require["if_author_is_new"] = _require_rules(
+            profile["require"]["if_author_is_new"], extra=True
+        )
+    return {"match": match, "require": require}
+
+
+def _require_rules(require, extra=False):
+    """One `require` block as plain data, with what it does not ask for left out.
+
+    A profile always says whether it wants an AI review. An `if_author_is_new`
+    block (`extra`) only adds requirements, so it says `ai_review` only when it
+    asks for one: `ai_review: false` there would read as a new author switching
+    the review off.
+    """
+    written = {}
+    if require["checks"]:
+        written["checks"] = list(require["checks"])
+    if require["ai_review"] or not extra:
+        written["ai_review"] = require["ai_review"]
+    if require["approvals"]:
+        written["approvals"] = [
+            {"team": wanted["team"], "count": wanted["count"]}
+            | ({"knows_the_code": True} if wanted["knows_the_code"] else {})
+            for wanted in require["approvals"]
+        ]
+    return written
+
+
+def _asks_for_anything(require):
+    """Does this require block, or an `if_author_is_new` one, ask for something?"""
+    return bool(require["checks"] or require["ai_review"] or require["approvals"])
+
+
+def _other_profile_matched(config, changed_files):
+    """Did a profile other than the default match the facts about the change?"""
+    return any(
+        _matches(config["profiles"][name]["match"], changed_files, {})
+        for name in config["profile_order"]
+        if name != config["default_profile"]
+    )
+
+
 def _matches(match, changed_files, answers):
-    if any(glob_match(pattern, path) for pattern in match["any_file_in"]
-           for path in changed_files):
-        return True
-    if match["every_file_in"] and changed_files and all(
-        any(glob_match(pattern, path) for pattern in match["every_file_in"])
-        for path in changed_files
-    ):
-        return True
-    return any(answers.get(question) is True for question in match["ask_classifier"])
+    return (
+        _matches_a_path(match["any_file_in"], changed_files)
+        or _matches_every_path(match["every_file_in"], changed_files)
+        or any(answers.get(question) is True for question in match["ask_classifier"])
+    )
+
+
+def _matches_a_path(globs, changed_files):
+    """Does at least one changed file match at least one of these globs?"""
+    return any(
+        glob_match(pattern, path) for pattern in globs for path in changed_files
+    )
+
+
+def _matches_every_path(globs, changed_files):
+    """Does every changed file match one of these globs, and is there one?"""
+    return bool(globs) and bool(changed_files) and all(
+        any(glob_match(pattern, path) for pattern in globs) for path in changed_files
+    )
 
 
 def glob_match(pattern, path):

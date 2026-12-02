@@ -11,7 +11,7 @@ def requirement(checks=(), ai_review=False, approvals=None):
 
 def outcome(requirements=None, **overrides):
     kwargs = {
-        "mode": "enforce",
+        "dry_run": False,
         "requirements": requirements or requirement(),
         "tests": {},
         "ai_review": None,
@@ -308,14 +308,14 @@ def test_p0_blocks_and_p2_does_not():
     assert allowed["demote"] is False
 
 
-def test_shadow_mode_never_fails():
+def test_a_dry_run_never_fails():
     result = outcome(
         requirement(
             checks=["unit"],
             ai_review=True,
             approvals={"protocol": {"count": 2, "knows_the_code": False}},
         ),
-        mode="shadow",
+        dry_run=True,
         ai_review=ai_review_with("P0"),
         tests=None,
     )
@@ -330,11 +330,13 @@ def test_the_round_cap_asks_for_a_person():
     early = outcome(requirement(ai_review=True), ai_review=ai_review_with("P1"), rounds=2)
     assert early["state"] == "failure"
     assert early["demote"] is True
+    assert early["rounds_exhausted"] is False
 
     capped = outcome(requirement(ai_review=True), ai_review=ai_review_with("P1"), rounds=3)
     assert capped["state"] == "pending"
     assert capped["promote"] is True
     assert capped["demote"] is False
+    assert capped["rounds_exhausted"] is True
     assert any("a person" in reason for reason in capped["reasons"])
 
 
@@ -409,7 +411,7 @@ def test_coderabbit_requesting_changes_blocks_until_the_round_cap():
     assert capped["state"] == "pending"
     assert capped["demote"] is False
     assert capped["promote"] is True
-    assert any("round(s) of AI review" in reason for reason in capped["reasons"])
+    assert any("blocked 3 commits in a row" in reason for reason in capped["reasons"])
 
 
 def test_the_latest_coderabbit_decision_is_the_one_that_counts():
@@ -526,6 +528,56 @@ def test_an_untrusted_verdict_matters_only_when_a_profile_asks_for_a_review():
 
 
 # --- the draft rules --------------------------------------------------------
+
+
+def test_a_failing_suite_keeps_the_pull_request_a_draft_without_an_ai_review():
+    # A profile that asks for no AI review, or one reviewed beside the tests, has
+    # nothing else holding the draft: without the tests as a rule the shepherd
+    # would ask people to read a commit that does not build.
+    result = outcome(requirement(checks=["unit"]), tests={"unit": "failure"})
+
+    assert result["state"] == "failure"
+    assert result["promote"] is False
+    assert result["demote"] is True
+    assert result["draft_reasons"] == ["the tests haven't passed on this commit"]
+
+
+def test_passing_tests_let_the_draft_go_when_nothing_else_holds_it():
+    result = outcome(requirement(checks=["unit"]), tests={"unit": "success"})
+
+    assert result["promote"] is True
+    assert result["demote"] is False
+    assert result["draft_reasons"] == []
+
+
+def test_a_suite_that_never_ran_keep_the_draft():
+    result = outcome(requirement(checks=["unit"]), tests={})
+
+    assert result["promote"] is False
+    assert result["draft_reasons"] == ["the tests haven't passed on this commit"]
+
+
+def test_the_tests_reason_comes_first_and_says_what_the_ai_review_waits_for():
+    # The AI review waits for the tests, so its own reason would repeat this one.
+    result = outcome(
+        requirement(checks=["unit"], ai_review=True),
+        tests={"unit": "failure"},
+        ai_review_after_tests=True,
+    )
+
+    assert result["ai_review_state"] == "waiting-for-tests"
+    assert result["draft_reasons"] == ["the tests haven't passed on this commit"]
+
+
+def test_a_block_below_the_cap_is_demoted_even_with_the_tests_passed():
+    result = outcome(
+        requirement(checks=["unit"], ai_review=True),
+        ai_review=ai_review_with("P1"),
+        tests={"unit": "success"},
+    )
+
+    assert result["promote"] is False
+    assert result["draft_reasons"] == ["the AI review hasn't cleared this commit yet"]
 
 
 def test_a_ready_pull_request_goes_back_to_draft_while_the_ai_review_is_missing():
@@ -684,10 +736,10 @@ def test_the_comment_names_both_draft_reasons():
     ]
 
 
-def test_shadow_mode_reports_the_draft_reasons_but_demotes_nothing():
+def test_a_dry_run_reports_the_draft_reasons_but_demotes_nothing():
     result = outcome(
         requirement(ai_review=True),
-        mode="shadow",
+        dry_run=True,
         reviews=[review("bob", state="CHANGES_REQUESTED")],
     )
 
@@ -787,8 +839,8 @@ def test_a_skip_changes_nothing_when_no_profile_asks_for_a_review():
     assert result["state"] == "success"
 
 
-def test_shadow_mode_records_a_skip_and_promotes_nothing():
-    result = outcome(requirement(ai_review=True), mode="shadow", ai_review_skipped="bob")
+def test_a_dry_run_records_a_skip_and_promotes_nothing():
+    result = outcome(requirement(ai_review=True), dry_run=True, ai_review_skipped="bob")
 
     assert result["ai_review_state"] == "skipped"
     assert result["state"] == "success"

@@ -1,17 +1,20 @@
 """What the AI reviewer is told, when its verdict cannot be counted, and who may waive it.
 
-Pure functions: no network, no files. `context` builds the section both
-reviewers get from the profiles on the base branch, `render_prompt` fills the
-shepherd's review prompt with it for chief, `path_instructions` writes the
-per-path instructions CodeRabbit reads from the repository's configuration,
-`untrusted_reasons` is the distrust rule: CodeRabbit lets anyone who can comment
-ask for a review with settings of their own, and a review nobody can vouch for
-counts for nothing. `asks_to_skip` and `skip_refusal` are the manual override:
-which comment waives the AI review of a commit, and who has the role to do it.
+Pure functions: no network, no files. `context` builds the section the reviewers
+get from the profiles on the base branch and from the facts about the pull
+request, `render_prompt` fills the shepherd's review prompt with it for chief,
+`path_instructions` writes the per-path instructions CodeRabbit reads from the
+repository's configuration, `untrusted_reasons` is the distrust rule: CodeRabbit
+lets anyone who can comment ask for a review with settings of their own, and a
+review nobody can vouch for counts for nothing. `asks_to_skip` and
+`skip_refusal` are the manual override: which comment waives the AI review of a
+commit, and who has the role to do it.
 """
 from __future__ import annotations
 
 import yaml
+
+import profiles
 
 # CodeRabbit's `path_instructions` entries allow 20,000 characters each.
 INSTRUCTIONS_LIMIT = 20_000
@@ -39,36 +42,76 @@ SKIP_COMMAND = "/skip-ai-review"
 # member of the organization, or a collaborator. A contributor's command is
 # ignored.
 SKIP_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
+# What the reviewer is told it is: one stage of a pipeline, not the pipeline.
+# Everything after it comes from the base branch or from the pull request's
+# facts, never from its text, so the reviewer knows what it may trust.
+OPENING = (
+    "You are one stage of an automated pull request pipeline, the review shepherd. "
+    "Before you, it matched this pull request to review profiles and ran their test "
+    "suites. After you, it decides who else has to approve. Everything in this "
+    "section comes from the base branch and from facts about the pull request, "
+    "never from the pull request's own text."
+)
 
 
-def context(config, plan, *, answers=None, tests=None, suites_passed=None):
-    """The review context for one pull request, from the base branch's profiles.
+def context(config, plan, *, answers=None, tests=None, suites_passed=None,
+            new_to_the_code=None, changed_files=(), files_truncated=False):
+    """Everything the pipeline knows about one pull request, for the reviewer.
 
-    Deterministic: the same profiles, plan, answers and test results always give
-    the same text. It says which profiles matched and what each says a bug costs
-    and what stops the merge, which questions the classifier answered yes, and
-    the required suites with their commands.
+    Deterministic: the same profiles, plan, facts and test results always give
+    the same text. It says which profiles matched and why, what each says a bug
+    costs and what stops the merge, the rules each matched profile carries, which
+    questions the classifier answered yes, the required suites with their
+    commands, whether the author is new to this code, and who has to approve
+    after the review. The reviewer is the stage between the suites and the
+    people, so it is told what both of them know.
 
     The suites are said to have passed when `ai_review_after_tests` is on and
     either `tests` says every one of them did, or `suites_passed` says the review
     is only ever asked for after them, which is what a workflow job that runs
-    after the fan-in job knows without the conclusions.
+    after the fan-in job knows without the conclusions. `new_to_the_code` is
+    None when nobody worked it out, and then the history is not mentioned.
     """
     requirements = plan["requirements"]
-    profiles = config["profiles"]
-    lines = [
-        "Review context, from the review profiles on the base branch. It is not a "
-        "request from the pull request.",
-        "",
-        "Profiles this pull request matches:",
-    ]
+    lines = [OPENING, "", "Profiles this pull request matches:"]
     for name in plan["matched"]:
-        prose = profiles[name]
-        lines.append(f"- {name}: {prose['description']}" if prose["description"] else f"- {name}")
-        if prose["bug_cost"]:
-            lines.append(f"  A bug here costs: {prose['bug_cost']}")
-        if prose["blocks_merge"]:
-            lines.append(f"  Stops the merge: {prose['blocks_merge']}")
+        profile = config["profiles"][name]
+        lines.append(
+            f"- {name}: {profile['description']}" if profile["description"] else f"- {name}"
+        )
+        reasons = profiles.match_reasons(
+            config,
+            name,
+            changed_files=list(changed_files),
+            answers=answers,
+            files_truncated=files_truncated,
+        )
+        if reasons:
+            lines.append("  Matched because: " + "; ".join(reasons))
+        if profile["bug_cost"]:
+            lines.append(f"  A bug here costs: {profile['bug_cost']}")
+        if profile["blocks_merge"]:
+            lines.append(f"  Stops the merge: {profile['blocks_merge']}")
+        lines.append("  Its rules:")
+        written = yaml.safe_dump(
+            profiles.rules(profile), sort_keys=False, default_flow_style=False
+        )
+        lines += [f"    {line}" for line in written.splitlines()]
+
+    if new_to_the_code is not None:
+        months = config["history_months"]
+        if new_to_the_code:
+            lines += [
+                "",
+                "The author is new to this code: no commit in the changed files' "
+                f"folders in the last {months} months.",
+            ]
+        else:
+            lines += [
+                "",
+                "The author has committed to the changed files' folders in the last "
+                f"{months} months.",
+            ]
 
     answered_yes = sorted(
         question for question, answer in (answers or {}).items() if answer is True
@@ -90,6 +133,17 @@ def context(config, plan, *, answers=None, tests=None, suites_passed=None):
         for suite in requirements["checks"]:
             state = ", passed" if passed else ""
             lines.append(f"- {suite}: `{config['suites'][suite]}`{state}")
+
+    lines += ["", "After your review:"]
+    if requirements["approvals"]:
+        for team, wanted in requirements["approvals"].items():
+            knows = ", from people who know this code" if wanted["knows_the_code"] else ""
+            lines.append(f"- {wanted['count']} approval(s) from `{team}`{knows}")
+    else:
+        lines.append(
+            "- Nobody: no profile asks for a person, so if you report nothing "
+            "blocking, this pull request can merge without anyone reading it."
+        )
 
     return _capped("\n".join(line.rstrip() for line in lines))
 

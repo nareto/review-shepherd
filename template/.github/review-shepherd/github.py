@@ -260,27 +260,32 @@ def set_labels(client, repo, number, wanted):
 
 
 def find_comment(client, repo, number, marker, author):
-    """The shepherd's own comment on the PR: its marker, and the App as its author.
+    """The shepherd's newest comment: its marker, and the App as its author.
 
     Anyone can comment the marker, and the shepherd cannot edit a comment it
-    does not own, so a comment written by anyone else is not adopted.
+    does not own, so a comment written by anyone else is not adopted. The newest
+    one is the one that carries the state: every later run reads it from there.
     """
-    for comment in paginate(
+    newest_first = reversed(paginate(
         client, f"/repos/{repo}/issues/{number}/comments", limit=300, newest=True
-    ):
+    ))
+    for comment in newest_first:
         user = (comment.get("user") or {}).get("login")
         if marker in (comment.get("body") or "") and user == author:
             return comment
     return None
 
 
-def upsert_comment(client, repo, number, marker, body, author):
-    existing = find_comment(client, repo, number, marker, author)
-    if existing:
-        return client.patch(
-            f"/repos/{repo}/issues/comments/{existing['id']}", payload={"body": body}
-        )
+def post_comment(client, repo, number, body):
+    """Write a new comment on the pull request, as the App."""
     return client.post(f"/repos/{repo}/issues/{number}/comments", payload={"body": body})
+
+
+def update_comment(client, repo, comment_id, body):
+    """Rewrite one of the App's own comments in place, which notifies nobody."""
+    return client.patch(
+        f"/repos/{repo}/issues/comments/{comment_id}", payload={"body": body}
+    )
 
 
 def issue_comments(client, repo, number):

@@ -1,8 +1,10 @@
 import profiles
 import pytest
 
-FUNDS = "Does this change who can move funds or sign transactions?"
-USERS = "Does this change what a user sees or what they sign?"
+FUNDS = "Does this change who can move funds?"
+SIGNING = "Does this change who can sign transactions?"
+USERS = "Does this change what a user sees?"
+ASKS_TO_SIGN = "Does this change what a user is asked to sign?"
 
 
 @pytest.mark.parametrize(
@@ -286,22 +288,22 @@ def test_no_questions_when_every_question_bearing_profile_matched(config):
 
 
 def test_only_the_unmatched_profiles_questions_are_asked(config):
-    assert asked(config, ["contracts/Vault.sol"]) == [USERS]
+    assert asked(config, ["contracts/Vault.sol"]) == [USERS, ASKS_TO_SIGN]
 
 
 def test_a_question_carries_the_description_of_the_profile_that_asks_it(config):
-    assert questions_for(config, ["contracts/Vault.sol"]) == [{
+    assert questions_for(config, ["contracts/Vault.sol"])[0] == {
         "question": USERS,
         "profile": "user-facing",
         "profile_description": (
             "What a user sees and what they sign: the web app, the wallet and the "
             "mobile app."
         ),
-    }]
+    }
 
 
 def test_a_pull_request_with_no_fact_at_all_asks_every_question(config):
-    assert asked(config, ["scripts/deploy.sh"]) == [FUNDS, USERS]
+    assert asked(config, ["scripts/deploy.sh"]) == [FUNDS, SIGNING, USERS, ASKS_TO_SIGN]
 
 
 def test_a_question_asked_by_two_profiles_is_asked_once():
@@ -334,7 +336,9 @@ def test_a_matched_skip_classifier_profile_means_no_call(config):
 def test_a_skip_classifier_profile_that_did_not_match_asks_nothing(config):
     # A mixed PR does not match `docs`, so its skip_classifier does not apply and
     # the other profiles' questions are asked as usual.
-    assert asked(config, ["docs/setup.md", "scripts/deploy.sh"]) == [FUNDS, USERS]
+    assert asked(config, ["docs/setup.md", "scripts/deploy.sh"]) == [
+        FUNDS, SIGNING, USERS, ASKS_TO_SIGN,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -417,7 +421,7 @@ def test_off_switch_does_not_lower_a_higher_count(template_text):
     assert plan["requirements"]["approvals"]["protocol"]["count"] == 2
 
 
-def test_mode_limits_and_the_classifier_have_defaults():
+def test_dry_run_and_the_classifier_have_defaults():
     config = profiles.load(
         """
 suites: {unit: make test}
@@ -428,7 +432,8 @@ profiles:
 """
     )
 
-    assert config["mode"] == "shadow"
+    # The shepherd acts: only a file that says so gets a dry run.
+    assert config["dry_run"] is False
     assert config["ai_reviewer"] == "coderabbit"
     assert config["ai_review_after_tests"] is True
     assert config["classifier"] == "jev"
@@ -436,6 +441,12 @@ profiles:
     assert config["history_months"] == 12
     assert config["max_ai_review_rounds"] == 3
     assert config["everyone_needs_a_person"] is False
+
+
+def test_a_dry_run_is_read_from_the_file(template_text):
+    config = profiles.load(template_text.replace("dry_run: false", "dry_run: true"))
+
+    assert config["dry_run"] is True
 
 
 def test_the_template_picks_coderabbit_and_jev(template_text):
@@ -522,7 +533,16 @@ profiles:
     "text, message",
     [
         ("just a list\n", "the profiles file must be a YAML mapping"),
-        ("mode: on\nsuites: {}\nprofiles: {}\n", "mode must be one of"),
+        (
+            "mode: shadow\nsuites: {unit: make}\nprofiles:\n  a:\n    match: {default: true}\n"
+            "    require: {checks: [unit]}\n",
+            "unknown keys: mode",
+        ),
+        (
+            "dry_run: 0\nsuites: {unit: make}\nprofiles:\n  a:\n"
+            "    match: {default: true}\n    require: {checks: [unit]}\n",
+            "dry_run must be true or false",
+        ),
         (
             "suites: {unit: make}\nprofiles:\n  a:\n    match: {any_file_in: [a/**]}\n"
             "    require: {checks: [unit]}\n",
@@ -594,6 +614,105 @@ profiles:
       if_author_is_new: {block}
 """
         )
+
+
+def reasons(config, name, changed_files, **facts):
+    return profiles.match_reasons(config, name, changed_files=changed_files, **facts)
+
+
+def test_a_truncated_file_list_is_the_only_reason(config):
+    assert reasons(config, "docs", ["scripts/deploy.sh"], files_truncated=True) == [
+        "the changed file list was truncated, so every profile applies"
+    ]
+
+
+def test_a_glob_matching_a_changed_file_is_a_reason(config):
+    assert reasons(config, "critical", ["contracts/Vault.sol"]) == [
+        "a changed file is under one of its paths"
+    ]
+
+
+def test_every_file_matching_is_a_reason_of_its_own(config):
+    assert reasons(config, "docs", ["docs/setup.md", "README.md"]) == [
+        "every changed file is under its paths"
+    ]
+
+
+def test_each_question_answered_yes_is_a_reason_of_its_own(config):
+    assert reasons(config, "critical", ["scripts/deploy.sh"], answers={FUNDS: True}) == [
+        f'the classifier answered yes to "{FUNDS}"'
+    ]
+    assert reasons(
+        config,
+        "critical",
+        ["scripts/deploy.sh"],
+        answers={FUNDS: True, SIGNING: True},
+    ) == [
+        f'the classifier answered yes to "{FUNDS}"',
+        f'the classifier answered yes to "{SIGNING}"',
+    ]
+
+
+def test_a_no_answer_is_no_reason(config):
+    assert reasons(config, "critical", ["scripts/deploy.sh"], answers={FUNDS: False}) == []
+
+
+def test_the_default_profile_is_a_reason_only_as_the_floor(config):
+    floor = ["no profile matched by its paths, so the default applies"]
+
+    assert reasons(config, "standard", ["scripts/deploy.sh"]) == floor
+    # Once another profile matched, the default is not the floor and says nothing.
+    assert reasons(config, "standard", ["contracts/Vault.sol"]) == []
+    assert reasons(config, "critical", ["contracts/Vault.sol"]) == [
+        "a changed file is under one of its paths"
+    ]
+
+
+def test_a_profiles_rules_leave_the_empty_and_the_default_out(config):
+    assert profiles.rules(config["profiles"]["docs"]) == {
+        "match": {"every_file_in": ["docs/**", "**/*.md"]},
+        "require": {"checks": ["link-check"], "ai_review": False},
+    }
+
+
+def test_a_profiles_rules_carry_knows_the_code_only_when_it_asks(config):
+    assert profiles.rules(config["profiles"]["critical"])["require"] == {
+        "checks": ["unit", "invariants", "fuzz", "mutation-on-diff"],
+        "ai_review": True,
+        "approvals": [{"team": "protocol", "count": 2}],
+        "if_author_is_new": {
+            "approvals": [{"team": "protocol", "count": 1, "knows_the_code": True}],
+        },
+    }
+
+
+def test_a_default_profiles_rules_say_it_is_the_default(config):
+    rules = profiles.rules(config["profiles"]["standard"])
+
+    assert rules["match"] == {"default": True}
+    assert rules["require"]["checks"] == ["unit", "types", "lint"]
+    # Nobody approves a `standard` change unless its author is new, and then
+    # the block says who.
+    assert "approvals" not in rules["require"]
+    assert rules["require"]["if_author_is_new"] == {
+        "approvals": [{"team": "engineers", "count": 1, "knows_the_code": True}],
+    }
+
+
+def test_a_profile_that_asks_nothing_for_a_new_author_has_no_block():
+    config = profiles.load(
+        """
+suites: {unit: make test}
+profiles:
+  standard:
+    match: {default: true}
+    require: {checks: [unit]}
+"""
+    )
+
+    assert profiles.rules(config["profiles"]["standard"])["require"] == {
+        "checks": ["unit"], "ai_review": False,
+    }
 
 
 def test_bot_detection():

@@ -7,6 +7,13 @@
 # once per head commit, which is what starts a review: the App holds
 # `issues: write` for its labels, so the write is attributed to the App.
 #
+# It runs twice for every run of review-check. On `requested`, when the run
+# starts, its only job is to put a ready pull request back in draft: a new commit
+# is ready for people once the tests and the AI review pass on it, and waiting for
+# the run to finish would leave it looking ready for as long as the pipeline
+# takes. On `completed` it decides. A run a `pull_request_review` started changes
+# no commit, so its `requested` job does nothing.
+#
 # `issue_comment` runs it too, from the default branch, for the one command it
 # handles: `/skip-ai-review`, which waives the AI review of the pull request's
 # current commit. It cannot be reached through review-check: a workflow started
@@ -21,7 +28,11 @@ name: review-decide
 on:
   workflow_run:
     workflows: [review-check]
-    types: [completed]
+    # `requested` is the run starting and `completed` the run ending: the first
+    # puts a ready pull request back in draft when a commit arrives, the second
+    # decides. Both run this file from the default branch, as `workflow_run`
+    # always does.
+    types: [requested, completed]
   issue_comment:
     types: [created]
 
@@ -30,12 +41,12 @@ permissions:
   actions: read
 
 concurrency:
-  # One decision per pull request at a time. Both triggers write the same sticky
-  # comment and the same commit status, and the comment carries the state the
-  # next run reads (the commits that blocked, the ones CodeRabbit was labelled
-  # for, the ones a person waived), so two runs that see different state must
-  # not overlap. Keyed by head commit, a comment run and the `workflow_run` for
-  # the same commit would be different groups, and the later writer would
+  # One decision per pull request at a time. Both triggers write the same commit
+  # status and the shepherd's new comments, and its newest comment carries the
+  # state the next run reads (the commits that blocked, the ones CodeRabbit was
+  # labelled for, the ones a person waived), so two runs that see different state
+  # must not overlap. Keyed by head commit, a comment run and the `workflow_run`
+  # for the same commit would be different groups, and the later writer would
   # overwrite a waiver it never saw. So both key by pull request and a run that
   # starts while another runs waits instead of cancelling it, which would drop
   # the state the cancelled run never wrote. A `workflow_run` for a fork carries
@@ -45,13 +56,18 @@ concurrency:
 
 jobs:
   decide:
-    # A `workflow_run` is a finished review-check. An `issue_comment` only
-    # matters when the comment is on a pull request and mentions the command:
-    # `decide` then reads it for real, alone on a line and outside a code block,
-    # from the event file, never from a shell string.
+    # A `workflow_run` job starts for both of its triggers and works out what to
+    # do: `requested` for a pull request run only, since a review event's run
+    # changes no commit, and `completed`. An `issue_comment` only matters when the
+    # comment is on a pull request and mentions the command: `decide` then reads
+    # it for real, alone on a line and outside a code block, from the event file,
+    # never from a shell string.
     if: >-
-      github.event_name == 'workflow_run' ||
-      (github.event.issue.pull_request != null &&
+      (github.event_name == 'workflow_run' &&
+       (github.event.action == 'completed' ||
+        github.event.workflow_run.event == 'pull_request')) ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request != null &&
        contains(github.event.comment.body, '/skip-ai-review'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -85,9 +101,10 @@ jobs:
           app-id: ${{ secrets.REVIEW_SHEPHERD_APP_ID }}
           private-key: ${{ secrets.REVIEW_SHEPHERD_APP_PRIVATE_KEY }}
           # Narrow the token to what this job uses. The App's own grant is
-          # wider: `contents: write` is there for marking a draft ready for
-          # review, so this token could push. That is why this job runs from the
-          # default branch and never checks out or runs pull request code.
+          # wider: `contents: write` is there for moving a pull request between
+          # draft and ready for review, so this token could push. That is why this
+          # job runs from the default branch and never checks out or runs pull
+          # request code.
           # `members: read` is the one organization permission: the team
           # membership reads that decide which approvals count, which
           # `GITHUB_TOKEN` cannot make.
@@ -103,8 +120,8 @@ jobs:
           "$RUNNER_TEMP/shepherd/bin/pip" install --quiet pyyaml==6.0.4
 
       # GITHUB_TOKEN reads the pull request, its reviews and every comment the
-      # distrust rule has to see; the App token is what the labels, the sticky
-      # comment, the review request, the draft state and the commit status are
+      # distrust rule has to see; the App token is what the labels, the shepherd's
+      # comments, the review request, the draft state and the commit status are
       # attributed to.
       - name: Decide and enforce
         env:

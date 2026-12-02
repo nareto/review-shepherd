@@ -18,7 +18,7 @@ TEMPLATE_CONFIG = (
 SHEPHERD_DIR = TEMPLATE_CONFIG.parent / "review-shepherd"
 
 APPROVAL_CONFIG = """
-mode: enforce
+dry_run: false
 suites: {unit: make test-unit}
 profiles:
   standard:
@@ -28,7 +28,7 @@ profiles:
 """
 
 AI_REVIEW_ONLY = """
-mode: enforce
+dry_run: false
 ai_reviewer: coderabbit
 suites: {unit: make test-unit}
 profiles:
@@ -42,7 +42,7 @@ profiles:
 """
 
 AI_REVIEW_AND_APPROVAL = """
-mode: enforce
+dry_run: false
 ai_reviewer: coderabbit
 suites: {unit: make test-unit}
 profiles:
@@ -56,14 +56,14 @@ profiles:
 # `scripts/**` is not `contracts/**`, so the critical profile is only out because
 # of the question: the classifier has to answer it for the profile to apply.
 QUESTION_CONFIG = """
-mode: enforce
+dry_run: false
 suites: {unit: make test-unit}
 profiles:
   critical:
     match:
       any_file_in: [contracts/**]
       ask_classifier:
-        - Does this change who can move funds or sign transactions?
+        - Does this change who can move funds?
     require:
       approvals: {team: engineers, count: 1}
   standard:
@@ -71,7 +71,7 @@ profiles:
     require: {checks: [unit]}
 """
 
-FUNDS = "Does this change who can move funds or sign transactions?"
+FUNDS = "Does this change who can move funds?"
 
 
 def a_plan(config, changed_files=("contracts/Vault.sol",)):
@@ -80,7 +80,7 @@ def a_plan(config, changed_files=("contracts/Vault.sol",)):
 
 def a_result(config, plan, ai_review=None, tests=None, reviews=(), **overrides):
     arguments = {
-        "mode": config["mode"],
+        "dry_run": config["dry_run"],
         "requirements": plan["requirements"],
         "tests": tests if tests is not None else {"unit": "success"},
         "ai_review": ai_review,
@@ -96,20 +96,29 @@ def a_result(config, plan, ai_review=None, tests=None, reviews=(), **overrides):
     return evaluate.evaluate(**arguments)
 
 
-def test_the_comment_round_trips_the_round_counter(config):
+def a_dry_run(template_text):
+    """The template's profiles as a dry run."""
+    return profiles.load(template_text.replace("dry_run: false", "dry_run: true"))
+
+
+def test_the_comment_carries_no_state_and_names_the_commit_it_evaluated(config):
     plan = a_plan(config)
     review = {"findings": []}
     result = a_result(config, plan, ai_review=review)
 
-    body = shepherd._comment(config, plan, result, {"unit": "success"}, review, "sha", ["one"])
-    comment = {"body": body}
+    body = shepherd._comment(
+        config, plan, result, {"unit": "success"}, review, "sha", "alice"
+    )
 
     assert "review shepherd" in body
     assert "`profile:critical`" in body
-    assert "Shadow mode" in body
     assert "| AI review | waiting for CodeRabbit's review of this commit |" in body
-    assert shepherd._blocking_shas(comment) == ["one"]
-    assert shepherd.STATE_MARKER in body
+    assert "Evaluated `sha`" in body
+    # The state belongs to the comment, not to what a reader sees: its digest is
+    # taken from the visible body alone.
+    assert shepherd.STATE_MARKER not in body
+    comment = {"body": shepherd._commented_body(body, {"blocking_shas": ["one"]})}
+    assert shepherd._state(comment)["blocking_shas"] == ["one"]
 
 
 def test_the_comment_names_every_matched_profile(config):
@@ -122,7 +131,7 @@ def test_the_comment_names_every_matched_profile(config):
 
     body = shepherd._comment(
         config, plan, result, {"unit": "success", "e2e-main-journeys": "success"},
-        {"findings": []}, "sha", [],
+        {"findings": []}, "sha", "alice",
     )
 
     assert "## review shepherd: `profile:critical`, `profile:user-facing`" in body
@@ -135,7 +144,9 @@ def test_the_comment_fails_closed_on_a_missing_ai_review(config, template_text):
     plan = a_plan(chief)
     result = a_result(chief, plan)
 
-    body = shepherd._comment(chief, plan, result, {"unit": "success"}, None, "sha", [])
+    body = shepherd._comment(
+        chief, plan, result, {"unit": "success"}, None, "sha", "alice"
+    )
 
     assert "| AI review | missing: the shepherd fails closed |" in body
     assert "AI review: the output is missing" in body
@@ -150,7 +161,9 @@ def test_the_comment_lists_chiefs_findings(config, template_text):
     review = {"findings": findings}
     result = a_result(chief, plan, ai_review=review)
 
-    body = shepherd._comment(chief, plan, result, {"unit": "success"}, review, "sha", [])
+    body = shepherd._comment(
+        chief, plan, result, {"unit": "success"}, review, "sha", "alice"
+    )
 
     assert "| AI review | 1 blocking (P0/P1) |" in body
     assert "<summary>AI review findings</summary>" in body
@@ -163,81 +176,84 @@ def test_the_comment_says_a_truncated_file_list_matches_every_profile(config):
     )
     result = a_result(config, plan, ai_review={"findings": []}, tests={})
 
-    body = shepherd._comment(config, plan, result, {}, {"findings": []}, "sha", [])
+    body = shepherd._comment(
+        config, plan, result, {}, {"findings": []}, "sha", "alice"
+    )
 
     assert "the changed file list was truncated" in body.lower()
     assert "every profile applies" in body
 
 
 def test_the_comment_survives_a_comment_without_our_state():
-    assert shepherd._blocking_shas(None) == []
-    assert shepherd._blocking_shas({"body": "hello"}) == []
-    assert shepherd._blocking_shas({"body": f"{shepherd.STATE_MARKER} not json -->"}) == []
-    assert shepherd._blocking_shas(
+    empty = {
+        "blocking_shas": [], "triggered": [], "skipped": {},
+        "head_sha": "", "digest": "",
+    }
+    assert shepherd._state(None) == empty
+    assert shepherd._state({"body": "hello"}) == empty
+    assert shepherd._state({"body": f"{shepherd.STATE_MARKER} not json -->"}) == empty
+    assert shepherd._state(
         {"body": f"{shepherd.STATE_MARKER} {json.dumps({'blocking_shas': 'nope'})} -->"}
-    ) == []
+    ) == empty
 
 
-def test_shadow_mode_says_what_it_would_require(config):
-    plan = a_plan(config)
-    result = a_result(config, plan)
+def test_a_dry_run_says_what_it_would_require(config, template_text):
+    dry_run = a_dry_run(template_text)
+    plan = a_plan(dry_run)
+    result = a_result(dry_run, plan)
 
-    description = shepherd._describe(config, plan, result)
+    description = shepherd._describe(dry_run, plan, result)
 
-    assert description.startswith("shadow (profile:critical): would require ")
+    assert description.startswith("dry run (profile:critical): would require ")
     assert len(description) <= 140
     assert "unit" in description
     assert "2 from protocol" in description
 
 
-def test_shadow_mode_names_every_matched_profile(config):
+def test_a_dry_run_names_every_matched_profile(config, template_text):
+    dry_run = a_dry_run(template_text)
     plan = profiles.compose(
-        config,
+        dry_run,
         changed_files=["wallet/src/Send.tsx", "contracts/Vault.sol"],
         new_to_the_code=False,
     )
-    result = a_result(config, plan)
+    result = a_result(dry_run, plan)
 
-    description = shepherd._describe(config, plan, result)
+    description = shepherd._describe(dry_run, plan, result)
 
     assert "profile:critical" in description
     assert "profile:user-facing" in description
     assert len(description) <= 140
 
 
-def test_enforce_mode_describes_the_first_problem(config, template_text):
-    enforce = profiles.load(template_text.replace("mode: shadow", "mode: enforce"))
-    plan = a_plan(enforce)
-    result = a_result(enforce, plan, tests={})
-    description = shepherd._describe(enforce, plan, result)
+def test_the_status_describes_the_first_problem(config):
+    plan = a_plan(config)
+    result = a_result(config, plan, tests={})
+    description = shepherd._describe(config, plan, result)
 
     assert description in result["failures"]
     assert len(description) <= 140
 
 
-def test_enforce_mode_says_when_everything_is_met(config, template_text):
-    enforce = profiles.load(template_text.replace("mode: shadow", "mode: enforce"))
+def test_the_status_says_when_everything_is_met(config):
     plan = profiles.compose(
-        enforce, changed_files=["docs/setup.md"], new_to_the_code=False
+        config, changed_files=["docs/setup.md"], new_to_the_code=False
     )
-    result = a_result(enforce, plan, tests={"link-check": "success"})
+    result = a_result(config, plan, tests={"link-check": "success"})
 
-    assert shepherd._describe(enforce, plan, result) == (
+    assert shepherd._describe(config, plan, result) == (
         "all requirements met (profile:docs)"
     )
 
 
-def test_enforce_mode_names_every_matched_profile_when_everything_is_met(
-    config, template_text
-):
-    enforce = profiles.load(template_text.replace("mode: shadow", "mode: enforce"))
+def test_the_status_names_every_matched_profile_when_everything_is_met(config):
     plan = profiles.compose(
-        enforce,
+        config,
         changed_files=["wallet/src/Send.tsx", "contracts/Vault.sol"],
         new_to_the_code=False,
     )
 
-    description = shepherd._describe(enforce, plan, {"state": "success"})
+    description = shepherd._describe(config, plan, {"state": "success"})
 
     assert description == "all requirements met (profile:critical, profile:user-facing)"
 
@@ -309,10 +325,11 @@ def test_plan_writes_the_matrix_the_questions_and_the_ai_review_decision(
     assert json.loads(written["suites"]) == suites
     assert "invariants" in suites and "mutation-on-diff" in suites
     assert all(entry["command"].startswith("make ") for entry in matrix["include"])
-    # `contracts/**` matched the critical profile, so the only question left is
-    # the user-facing one.
+    # `contracts/**` matched the critical profile, so the only questions left are
+    # the user-facing ones.
     assert [item["question"] for item in json.loads(written["questions"])] == [
-        "Does this change what a user sees or what they sign?"
+        "Does this change what a user sees?",
+        "Does this change what a user is asked to sign?",
     ]
     assert written["ai_review_after_tests"] == "true"
     # The context the AI review gets, from the base branch's profiles.
@@ -343,7 +360,7 @@ def test_plan_says_whether_the_ai_review_waits_for_the_tests(monkeypatch, tmp_pa
 def test_plan_with_the_classifiers_answers_adds_the_profile(monkeypatch, tmp_path):
     answers = tmp_path / "classifier.json"
     answers.write_text(json.dumps({
-        "answers": {"Does this change what a user sees or what they sign?": True},
+        "answers": {"Does this change what a user sees?": True},
         "model": "jev-1.14.0",
         "assumed_yes": False,
     }))
@@ -552,7 +569,7 @@ def a_skip_comment(body=review.SKIP_COMMAND, login="bob", association="MEMBER"):
     }
 
 
-def a_sticky(**state):
+def an_app_comment(**state):
     """The App's own comment, with the state a previous run wrote."""
     payload = {"blocking_shas": [], "triggered": [], "skipped": {}, **state}
     return {
@@ -560,6 +577,27 @@ def a_sticky(**state):
         "user": {"login": "review-shepherd[bot]"},
         "body": f"{shepherd.MARKER}\n\n{shepherd.STATE_MARKER} {json.dumps(payload)} -->",
     }
+
+
+def as_a_previous_comment(body, **state):
+    """A comment that said what this run just said, with the state changed as asked.
+
+    The pull request holds what a run posted, and the next run reads it back: the
+    body is the visible part, and the state is the one that body was posted with,
+    with `state` laid over it.
+    """
+    visible = body.split(shepherd.STATE_MARKER)[0].rstrip("\n")
+    payload = {**shepherd._state({"body": body}), **state}
+    return {
+        "id": 7,
+        "user": {"login": "review-shepherd[bot]"},
+        "body": shepherd._commented_body(visible, payload),
+    }
+
+
+def the_posted_body(log, index=0):
+    """The body of the comment this run posted, as it went to the API."""
+    return calls(log, "POST", "/issues/1/comments")[index]["payload"]["body"]
 
 
 def a_zip(name, payload):
@@ -574,27 +612,35 @@ def a_decide_run(monkeypatch, tmp_path, *, commits, reviews, pull_requests,
                  bot="review-shepherd[bot]", config=APPROVAL_CONFIG, draft=False,
                  ai_review=None, classified=None, tests=None, comments=(),
                  files=({"filename": "contracts/Vault.sol"},), labels=(), body="",
-                 engineers=("bob",), comment=None, any_commits=None):
+                 engineers=("bob",), teams=None, comment=None, any_commits=None,
+                 action=None, run_event="pull_request", author="alice",
+                 state="open", head="head"):
     """Run `shepherd.py decide` end to end: the reads and writes go to the fake API.
 
     `commits` answers a commit query filtered by author, `any_commits` the one
     that asks whether anybody committed to the folders at all; when
     `any_commits` is unset it is the same list, which is what the API says when
     the author's commits are the only ones. `comment` turns the triggering event
-    into an `issue_comment`; otherwise it is a finished `workflow_run` for the
-    head commit.
+    into an `issue_comment`; otherwise the payload is a `workflow_run` for
+    review-check, with `action` as the run's own action and `run_event` as the
+    event that started it. `teams` maps a team slug to its logins, on top of
+    `engineers`. `head` is the commit the pull request has now: the run is always
+    for the commit `head`, so another value is a run a newer push has replaced.
     """
     if any_commits is None:
         any_commits = commits
     if comment is None:
         event = {
             "workflow_run": {
+                "event": run_event,
                 "repository": {"full_name": "o/r"},
                 "head_sha": "head",
                 "html_url": "https://github.test/run",
                 "pull_requests": pull_requests,
             }
         }
+        if action is not None:
+            event["action"] = action
     else:
         event = {
             "action": "created",
@@ -621,15 +667,16 @@ def a_decide_run(monkeypatch, tmp_path, *, commits, reviews, pull_requests,
         )
         downloads[url] = a_zip(f"{name}.json", payload)
 
+    memberships = {"engineers": list(engineers), **(teams or {})}
     log = fake_api(monkeypatch, {
         "/pulls/1": {
             "number": 1,
-            "state": "open",
-            "user": {"login": "alice", "type": "User"},
+            "state": state,
+            "user": {"login": author, "type": "User"},
             "draft": draft,
             "node_id": "node",
             "body": body,
-            "head": {"sha": "head"},
+            "head": {"sha": head},
             "base": {"ref": "main"},
         },
         "/contents/.github/review-profiles.yml": {
@@ -639,7 +686,6 @@ def a_decide_run(monkeypatch, tmp_path, *, commits, reviews, pull_requests,
         "/pulls/1/reviews": reviews,
         "/pulls/1/requested_reviewers": {"users": []},
         "/commits": lambda params: commits if params.get("author") else any_commits,
-        "/orgs/o/teams/engineers/members": [{"login": login} for login in engineers],
         "/issues/1/labels": [{"name": label} for label in labels],
         "/issues/1/comments": list(comments),
         "/actions/workflows/review-check.yml/runs": {
@@ -647,6 +693,12 @@ def a_decide_run(monkeypatch, tmp_path, *, commits, reviews, pull_requests,
         },
         "/actions/runs/9/artifacts": {"artifacts": artifacts},
         "/pulls": [],
+        **{
+            f"/orgs/o/teams/{team}/members": [
+                {"login": login} for login in logins
+            ]
+            for team, logins in memberships.items()
+        },
     }, downloads)
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
     monkeypatch.setenv("GITHUB_TOKEN", "reader")
@@ -699,7 +751,7 @@ def test_decide_counts_an_approval_from_someone_who_knows_the_code(
     # Team membership is read with the App: `GITHUB_TOKEN` cannot see it.
     members = calls(log, "GET", "/teams/engineers/members")
     assert members and {entry["token"] for entry in members} == {"writer"}
-    # The sticky comment is written as the App too.
+    # The comment is written as the App too.
     posted = calls(log, "POST", "/issues/1/comments")
     assert len(posted) == 1
     assert posted[0]["payload"]["body"].startswith(shepherd.MARKER)
@@ -874,7 +926,9 @@ def test_coderabbit_requesting_changes_demotes_and_counts_a_round(monkeypatch, t
     # The commit is recorded as a round of the loop, before the cap sends the PR
     # back to a person.
     posted = calls(log, "POST", "/issues/1/comments")
-    assert shepherd._blocking_shas({"body": posted[0]["payload"]["body"]}) == ["head"]
+    assert shepherd._state({"body": posted[0]["payload"]["body"]})["blocking_shas"] == [
+        "head"
+    ]
 
 
 def test_coderabbits_approval_does_not_approve_for_a_team(monkeypatch, tmp_path):
@@ -1027,26 +1081,16 @@ def test_decide_removes_the_label_first_so_the_new_commit_is_reviewed(
 def test_decide_labels_once_per_head_commit(monkeypatch, tmp_path):
     first_code, first = a_second_commit_run(monkeypatch, tmp_path)
     assert the_label_added(first) is not None
-    sticky = {
-        "id": 7,
-        "user": {"login": "review-shepherd[bot]"},
-        "body": (
-            f"{shepherd.MARKER}\n\n#### review shepherd\n\n"
-            f"{shepherd.STATE_MARKER} "
-            + json.dumps({"blocking_shas": [], "triggered": ["head"]})
-            + " -->"
-        ),
-    }
+    previous = an_app_comment(triggered=["head"])
 
-    code, log = a_second_commit_run(monkeypatch, tmp_path, comments=[sticky])
+    code, log = a_second_commit_run(monkeypatch, tmp_path, comments=[previous])
 
     assert first_code == 0 and code == 0
     assert the_label_added(log) is None
-    # The state carried the earlier commit and the sticky comment keeps it.
-    posted = [
-        entry for entry in log
-        if entry["method"] == "PATCH" and "/issues/comments/" in entry["endpoint"]
-    ]
+    # The state carried the earlier commit, so it is still read: the comment that
+    # carries it is the newest one, and this run posts a new one because the
+    # body it says is new.
+    posted = calls(log, "POST", "/issues/1/comments")
     assert '"triggered": ["head"]' in posted[0]["payload"]["body"]
 
 
@@ -1077,10 +1121,10 @@ def test_decide_waits_for_the_tests_before_labelling(monkeypatch, tmp_path):
     assert status[0]["payload"]["state"] == "failure"
 
 
-def test_decide_still_labels_for_coderabbit_in_shadow_mode(monkeypatch, tmp_path):
-    shadow = AI_REVIEW_ONLY.replace("mode: enforce", "mode: shadow")
+def test_decide_still_labels_for_coderabbit_in_a_dry_run(monkeypatch, tmp_path):
+    dry_run = AI_REVIEW_ONLY.replace("dry_run: false", "dry_run: true")
 
-    code, log = a_second_commit_run(monkeypatch, tmp_path, config=shadow)
+    code, log = a_second_commit_run(monkeypatch, tmp_path, config=dry_run)
 
     assert code == 0
     assert the_label_added(log) is not None
@@ -1155,12 +1199,16 @@ def test_a_command_from_the_actions_bot_is_untrusted_too(monkeypatch, tmp_path):
     assert status[0]["payload"]["state"] == "pending"
 
 
-def test_the_state_round_trips_blocked_labelled_and_skipped_commits():
+def test_the_state_round_trips_blocked_labelled_skipped_and_the_commit():
     body = (
         f"{shepherd.STATE_MARKER} "
-        + json.dumps(
-            {"blocking_shas": ["one"], "triggered": ["two"], "skipped": {"three": "bob"}}
-        )
+        + json.dumps({
+            "blocking_shas": ["one"],
+            "triggered": ["two"],
+            "skipped": {"three": "bob"},
+            "head_sha": "three",
+            "digest": "0123456789abcdef",
+        })
         + " -->"
     )
 
@@ -1170,26 +1218,35 @@ def test_the_state_round_trips_blocked_labelled_and_skipped_commits():
         "blocking_shas": ["one"],
         "triggered": ["two"],
         "skipped": {"three": "bob"},
+        "head_sha": "three",
+        "digest": "0123456789abcdef",
     }
-    empty = {"blocking_shas": [], "triggered": [], "skipped": {}}
+    empty = {
+        "blocking_shas": [], "triggered": [], "skipped": {},
+        "head_sha": "", "digest": "",
+    }
     assert shepherd._state(None) == empty
     assert shepherd._state({"body": "no state here"}) == empty
     # A state a person could have typed is not trusted either.
     assert shepherd._state(
         {"body": f"{shepherd.STATE_MARKER} {json.dumps({'skipped': 'bob'})} -->"}
     ) == empty
+    assert shepherd._state(
+        {"body": f"{shepherd.STATE_MARKER} {json.dumps({'head_sha': 7, 'digest': []})} -->"}
+    ) == empty
 
 
-def test_the_comment_says_when_the_review_waits_for_tests(config, template_text):
-    enforce = profiles.load(template_text.replace("mode: shadow", "mode: enforce"))
+def test_the_comment_says_when_the_review_waits_for_tests(config):
     plan = profiles.compose(
-        enforce, changed_files=["contracts/Vault.sol"], new_to_the_code=False
+        config, changed_files=["contracts/Vault.sol"], new_to_the_code=False
     )
     result = a_result(
-        enforce, plan, tests={"unit": "failure"}, ai_review_after_tests=True
+        config, plan, tests={"unit": "failure"}, ai_review_after_tests=True
     )
 
-    body = shepherd._comment(enforce, plan, result, {"unit": "failure"}, None, "sha", [])
+    body = shepherd._comment(
+        config, plan, result, {"unit": "failure"}, None, "sha", "alice"
+    )
 
     assert "| AI review | waiting for the tests to pass" in body
 
@@ -1341,6 +1398,44 @@ def test_a_ready_pull_request_that_needs_no_ai_review_is_left_alone(monkeypatch,
     assert draft_changes(log) == []
 
 
+def test_a_failing_suite_keeps_a_ready_pull_request_a_draft(monkeypatch, tmp_path):
+    # No profile asks for an AI review here, so only the tests stand between the
+    # commit and the people who would read it.
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=TESTS_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        tests={"unit": "failure"},
+        draft=False,
+    )
+
+    assert code == 0
+    assert draft_changes(log) == ["draft"]
+    assert (
+        "- Moved back to draft: the tests haven't passed on this commit"
+        in the_posted_body(log)
+    )
+
+
+def test_passing_tests_let_a_draft_go_when_nothing_else_holds_it(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=TESTS_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        tests={"unit": "success"},
+        draft=True,
+    )
+
+    assert code == 0
+    assert draft_changes(log) == ["ready"]
+
+
 def test_a_persons_change_request_demotes_the_pull_request(monkeypatch, tmp_path):
     code, log = a_decide_run(
         monkeypatch,
@@ -1451,12 +1546,12 @@ def test_a_pull_request_waiting_for_the_ai_review_asks_nobody(monkeypatch, tmp_p
     assert calls(log, "POST", "/requested_reviewers") == []
 
 
-def test_shadow_mode_would_move_it_back_to_draft_but_does_not(monkeypatch, tmp_path):
-    shadow = AI_REVIEW_ONLY.replace("mode: enforce", "mode: shadow")
+def test_a_dry_run_would_move_it_back_to_draft_but_does_not(monkeypatch, tmp_path):
+    dry_run = AI_REVIEW_ONLY.replace("dry_run: false", "dry_run: true")
     code, log = a_decide_run(
         monkeypatch,
         tmp_path,
-        config=shadow,
+        config=dry_run,
         commits=[],
         reviews=[],
         pull_requests=[{"number": 1}],
@@ -1467,6 +1562,8 @@ def test_shadow_mode_would_move_it_back_to_draft_but_does_not(monkeypatch, tmp_p
     assert code == 0
     assert draft_changes(log) == []
     body = calls(log, "POST", "/issues/1/comments")[0]["payload"]["body"]
+    assert body.startswith(shepherd.MARKER)
+    assert "**Dry run:** the shepherd changes nothing and blocks nothing." in body
     assert (
         "- Would move back to draft: the AI review hasn't cleared this commit yet"
         in body
@@ -1558,7 +1655,7 @@ def test_a_skip_on_an_older_commit_does_not_waive_a_new_head(monkeypatch, tmp_pa
         commits=[],
         reviews=[],
         pull_requests=[{"number": 1}],
-        comments=[a_sticky(skipped={"older": "bob"})],
+        comments=[an_app_comment(skipped={"older": "bob"})],
     )
 
     assert code == 0
@@ -1575,14 +1672,15 @@ def test_a_recorded_skip_applies_to_a_later_run_of_the_same_head(monkeypatch, tm
         commits=[],
         reviews=[],
         pull_requests=[{"number": 1}],
-        comments=[a_sticky(skipped={"head": "bob"})],
+        comments=[an_app_comment(skipped={"head": "bob"})],
     )
 
     assert code == 0
     assert calls(log, "POST", "/statuses/head")[0]["payload"]["state"] == "success"
-    patched = [entry for entry in log
-               if entry["method"] == "PATCH" and "/issues/comments/" in entry["endpoint"]]
-    assert "| AI review | skipped by @bob for head |" in patched[0]["payload"]["body"]
+    # The body changed (the AI review is now skipped), so this is a new comment:
+    # an edit would leave the people on the pull request unaware.
+    posted = calls(log, "POST", "/issues/1/comments")
+    assert "| AI review | skipped by @bob for head |" in posted[0]["payload"]["body"]
 
 
 def test_a_skip_also_waives_a_missing_chief_review(monkeypatch, tmp_path):
@@ -1628,13 +1726,13 @@ def test_a_skipped_commits_findings_stay_in_the_comment_as_advisory(
     assert "**P1** `f` t" in posted
 
 
-def test_shadow_mode_records_a_skip_and_promotes_nothing(monkeypatch, tmp_path):
-    shadow = AI_REVIEW_ONLY.replace("mode: enforce", "mode: shadow")
+def test_a_dry_run_records_a_skip_and_promotes_nothing(monkeypatch, tmp_path):
+    dry_run = AI_REVIEW_ONLY.replace("dry_run: false", "dry_run: true")
 
     code, log = a_decide_run(
         monkeypatch,
         tmp_path,
-        config=shadow,
+        config=dry_run,
         commits=[],
         reviews=[],
         pull_requests=[],
@@ -1645,7 +1743,7 @@ def test_shadow_mode_records_a_skip_and_promotes_nothing(monkeypatch, tmp_path):
     assert code == 0
     assert draft_changes(log) == []
     posted = calls(log, "POST", "/issues/1/comments")[0]["payload"]["body"]
-    assert "Shadow mode" in posted
+    assert "**Dry run:**" in posted
     assert "| AI review | skipped by @bob for head |" in posted
     assert shepherd._state({"body": posted})["skipped"] == {"head": "bob"}
 
@@ -1693,3 +1791,498 @@ def test_an_author_without_history_is_new_to_the_code(monkeypatch, config):
     )
 
     assert newcomer is True
+
+
+# --- the round cap and who is asked -----------------------------------------
+
+FALLBACK_CONFIG = """
+dry_run: false
+fallback_team: qa
+ai_reviewer: coderabbit
+suites: {unit: make test-unit}
+profiles:
+  standard:
+    match: {default: true}
+    require:
+      ai_review: true
+      approvals: {team: engineers, count: 1}
+"""
+
+TESTS_ONLY = """
+dry_run: false
+suites: {unit: make test-unit}
+profiles:
+  standard:
+    match: {default: true}
+    require:
+      checks: [unit]
+"""
+
+
+def the_state_of(log):
+    """The state the run wrote into the comment it posted."""
+    return shepherd._state({"body": the_posted_body(log)})
+
+
+def test_a_clear_ai_review_resets_the_rounds(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_review("APPROVED")],
+        pull_requests=[{"number": 1}],
+        comments=[an_app_comment(blocking_shas=["one", "two"])],
+    )
+
+    assert code == 0
+    assert the_state_of(log)["blocking_shas"] == []
+
+
+def test_a_skipped_ai_review_resets_the_rounds(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[],
+        comments=[an_app_comment(blocking_shas=["one", "two"])],
+        comment=a_skip_comment(),
+    )
+
+    assert code == 0
+    assert the_state_of(log)["blocking_shas"] == []
+
+
+def test_a_waiting_ai_review_keeps_the_rounds(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        comments=[an_app_comment(blocking_shas=["one"])],
+    )
+
+    assert code == 0
+    assert the_state_of(log)["blocking_shas"] == ["one"]
+
+
+def test_a_commit_whose_tests_did_not_pass_keeps_the_rounds(monkeypatch, tmp_path):
+    waiting = AI_REVIEW_ONLY.replace(
+        "      ai_review: true", "      ai_review: true\n      checks: [unit]"
+    )
+
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=waiting,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        tests={"unit": "failure"},
+        comments=[an_app_comment(blocking_shas=["one"])],
+    )
+
+    assert code == 0
+    assert the_state_of(log)["blocking_shas"] == ["one"]
+
+
+def test_a_block_after_a_clear_run_counts_as_the_first_round(monkeypatch, tmp_path):
+    # The cap exists to stop an endless back and forth with the AI reviewer, so
+    # it counts blocks in a row: two older blocks do not count against a commit
+    # the review cleared, so the next block starts the count again.
+    _, cleared = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_review("APPROVED")],
+        pull_requests=[{"number": 1}],
+        comments=[an_app_comment(blocking_shas=["one", "two"])],
+    )
+    previous = as_a_previous_comment(the_posted_body(cleared))
+
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_review("CHANGES_REQUESTED")],
+        pull_requests=[{"number": 1}],
+        comments=[previous],
+    )
+
+    assert code == 0
+    assert the_state_of(log)["blocking_shas"] == ["head"]
+    assert calls(log, "POST", "/statuses/head")[0]["payload"]["state"] == "failure"
+
+
+def test_at_the_round_cap_a_short_team_gets_a_reviewer(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_AND_APPROVAL,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_review("CHANGES_REQUESTED")],
+        pull_requests=[{"number": 1}],
+        draft=True,
+        comments=[an_app_comment(blocking_shas=["one", "two"])],
+    )
+
+    assert code == 0
+    assert draft_changes(log) == ["ready"]
+    requested = calls(log, "POST", "/requested_reviewers")
+    assert [entry["payload"] for entry in requested] == [{"reviewers": ["bob"]}]
+
+
+def test_at_the_round_cap_the_fallback_team_gets_it_when_no_team_is_short(
+    monkeypatch, tmp_path
+):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=FALLBACK_CONFIG,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[an_approval("bob"), a_coderabbit_review("CHANGES_REQUESTED")],
+        pull_requests=[{"number": 1}],
+        draft=True,
+        comments=[an_app_comment(blocking_shas=["one", "two"])],
+        teams={"qa": ("quinn",)},
+    )
+
+    assert code == 0
+    assert draft_changes(log) == ["ready"]
+    # The fallback team's membership is read with the App, like the other teams.
+    members = calls(log, "GET", "/teams/qa/members")
+    assert members and {entry["token"] for entry in members} == {"writer"}
+    requested = calls(log, "POST", "/requested_reviewers")
+    assert [entry["payload"] for entry in requested] == [{"reviewers": ["quinn"]}]
+
+
+def test_at_the_round_cap_without_a_fallback_team_nobody_is_asked(
+    monkeypatch, tmp_path
+):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_AND_APPROVAL,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[an_approval("bob"), a_coderabbit_review("CHANGES_REQUESTED")],
+        pull_requests=[{"number": 1}],
+        draft=True,
+        comments=[an_app_comment(blocking_shas=["one", "two"])],
+    )
+
+    assert code == 0
+    assert draft_changes(log) == ["ready"]
+    assert calls(log, "POST", "/requested_reviewers") == []
+    assert calls(log, "GET", "/teams/engineers/members")
+
+
+def test_a_block_below_the_cap_asks_nobody(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_AND_APPROVAL,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_review("CHANGES_REQUESTED")],
+        pull_requests=[{"number": 1}],
+        draft=False,
+    )
+
+    assert code == 0
+    assert calls(log, "POST", "/requested_reviewers") == []
+
+
+# --- the shepherd's comments ------------------------------------------------
+
+
+def test_a_changed_decision_is_a_new_comment(monkeypatch, tmp_path):
+    _, first = a_second_commit_run(monkeypatch, tmp_path)
+    previous = as_a_previous_comment(the_posted_body(first))
+
+    code, log = a_second_commit_run(
+        monkeypatch,
+        tmp_path,
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_approved()],
+        comments=[previous],
+    )
+
+    assert code == 0
+    posted = calls(log, "POST", "/issues/1/comments")
+    assert len(posted) == 1
+    assert "| AI review | nothing blocking |" in posted[0]["payload"]["body"]
+    # A new comment is what notifies the people on the pull request, so this is
+    # a post and not an edit of the older one.
+    assert [entry for entry in log if entry["method"] == "PATCH"] == []
+
+
+def test_a_decision_that_says_the_same_thing_again_writes_nothing(monkeypatch, tmp_path):
+    _, first = a_second_commit_run(monkeypatch, tmp_path)
+    previous = as_a_previous_comment(the_posted_body(first))
+
+    code, log = a_second_commit_run(monkeypatch, tmp_path, comments=[previous])
+
+    assert code == 0
+    assert calls(log, "POST", "/issues/1/comments") == []
+    assert [entry for entry in log if entry["method"] == "PATCH"] == []
+    # The decision itself still happened.
+    assert calls(log, "POST", "/statuses/head")[0]["payload"]["state"] == "pending"
+
+
+def test_a_state_only_change_edits_the_newest_comment(monkeypatch, tmp_path):
+    _, first = a_second_commit_run(monkeypatch, tmp_path)
+    # The same body, posted by a run that had not asked CodeRabbit yet.
+    previous = as_a_previous_comment(the_posted_body(first), triggered=[])
+
+    code, log = a_second_commit_run(monkeypatch, tmp_path, comments=[previous])
+
+    assert code == 0
+    patched = [entry for entry in log if entry["method"] == "PATCH"]
+    assert len(patched) == 1
+    assert patched[0]["endpoint"] == "/repos/o/r/issues/comments/7"
+    assert '"triggered": ["head"]' in patched[0]["payload"]["body"]
+    # An edit notifies nobody, which is why the state moves this way.
+    assert calls(log, "POST", "/issues/1/comments") == []
+
+
+def test_the_newest_app_comment_carries_the_state(monkeypatch, tmp_path):
+    older = {**an_app_comment(skipped={"head": "bob"}), "id": 7}
+    newer = {**an_app_comment(), "id": 8}
+
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        comments=[older, newer],
+    )
+
+    assert code == 0
+    # The older comment waived the review; the newer one is the state, and it
+    # says nothing about a waiver.
+    assert calls(log, "POST", "/statuses/head")[0]["payload"]["state"] == "pending"
+    assert the_state_of(log)["skipped"] == {}
+
+
+def test_a_failing_suite_sends_the_comment_to_the_author(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=TESTS_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        tests={"unit": "failure"},
+    )
+
+    assert code == 0
+    lines = the_posted_body(log).splitlines()
+    assert lines[:5] == [
+        shepherd.MARKER,
+        "## review shepherd: `profile:standard`",
+        "",
+        "@alice: this commit needs a fix from you before it goes to review.",
+        "",
+    ]
+
+
+def test_a_block_below_the_cap_sends_the_comment_to_the_author(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_review("CHANGES_REQUESTED")],
+        pull_requests=[{"number": 1}],
+        draft=False,
+    )
+
+    assert code == 0
+    assert (
+        "@alice: this commit needs a fix from you before it goes to review."
+        in the_posted_body(log)
+    )
+
+
+def test_a_block_at_the_cap_does_not_send_the_comment_to_the_author(
+    monkeypatch, tmp_path
+):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_AND_APPROVAL,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_review("CHANGES_REQUESTED")],
+        pull_requests=[{"number": 1}],
+        draft=True,
+        comments=[an_app_comment(blocking_shas=["one", "two"])],
+    )
+
+    assert code == 0
+    # A person takes over at the cap, so the author is not what the comment asks.
+    assert "@alice" not in the_posted_body(log)
+
+
+def test_a_dry_run_never_mentions_the_author(monkeypatch, tmp_path):
+    dry_run = TESTS_ONLY.replace("dry_run: false", "dry_run: true")
+
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=dry_run,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        tests={"unit": "failure"},
+    )
+
+    assert code == 0
+    assert "@alice" not in the_posted_body(log)
+
+
+def test_a_bot_author_is_not_mentioned(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=TESTS_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        tests={"unit": "failure"},
+        author="copilot[bot]",
+    )
+
+    assert code == 0
+    assert "@copilot[bot]" not in the_posted_body(log)
+
+
+# --- the pipeline starting on a push ----------------------------------------
+
+
+def a_push_run(monkeypatch, tmp_path, **overrides):
+    """`decide` for the `requested` run review-check starts: the pipeline's first step."""
+    arguments = {
+        "action": "requested",
+        "config": AI_REVIEW_ONLY,
+        "commits": [],
+        "reviews": [],
+        "pull_requests": [{"number": 1}],
+    }
+    arguments.update(overrides)
+    return a_decide_run(monkeypatch, tmp_path, **arguments)
+
+
+def test_a_push_puts_a_ready_pull_request_back_in_draft(monkeypatch, tmp_path):
+    code, log = a_push_run(monkeypatch, tmp_path)
+
+    assert code == 0
+    assert draft_changes(log) == ["draft"]
+    # It says nothing: GitHub's timeline records the App's conversion, and the
+    # finished run is the one that comments.
+    assert calls(log, "POST", "/issues/1/comments") == []
+    assert calls(log, "POST", "/statuses/head") == []
+
+
+def test_a_push_on_an_already_decided_commit_is_a_retarget_or_a_reopen(
+    monkeypatch, tmp_path
+):
+    code, log = a_push_run(monkeypatch, tmp_path, comments=[an_app_comment(head_sha="head")])
+
+    assert code == 0
+    assert draft_changes(log) == []
+
+
+def test_a_push_leaves_a_draft_alone(monkeypatch, tmp_path):
+    code, log = a_push_run(monkeypatch, tmp_path, draft=True)
+
+    assert code == 0
+    assert draft_changes(log) == []
+
+
+def test_a_push_to_a_closed_pull_request_is_left_alone(monkeypatch, tmp_path):
+    code, log = a_push_run(monkeypatch, tmp_path, state="closed")
+
+    assert code == 0
+    assert draft_changes(log) == []
+
+
+def test_a_push_in_a_dry_run_changes_nothing(monkeypatch, tmp_path):
+    dry_run = AI_REVIEW_ONLY.replace("dry_run: false", "dry_run: true")
+
+    code, log = a_push_run(monkeypatch, tmp_path, config=dry_run)
+
+    assert code == 0
+    assert draft_changes(log) == []
+
+
+def test_a_push_with_an_invalid_profiles_file_posts_nothing(monkeypatch, tmp_path):
+    code, log = a_push_run(monkeypatch, tmp_path, config="mode: shadow\n")
+
+    assert code == 0
+    assert draft_changes(log) == []
+    # The finished run is the one that fails closed, with a failing status.
+    assert calls(log, "POST", "/statuses/head") == []
+
+
+def test_a_late_run_does_not_undo_the_decision_on_a_newer_commit(monkeypatch, tmp_path):
+    # The run that starts is for `head`, the pull request is already on `newer`,
+    # and the shepherd has decided on `newer`: nothing arrived that needs a draft.
+    code, log = a_push_run(
+        monkeypatch, tmp_path, head="newer", comments=[an_app_comment(head_sha="newer")]
+    )
+
+    assert code == 0
+    assert draft_changes(log) == []
+
+
+def test_a_late_run_still_drafts_a_newer_commit_nobody_decided_on(monkeypatch, tmp_path):
+    code, log = a_push_run(
+        monkeypatch, tmp_path, head="newer", comments=[an_app_comment(head_sha="head")]
+    )
+
+    assert code == 0
+    assert draft_changes(log) == ["draft"]
+
+
+def test_a_finished_run_for_a_replaced_commit_decides_nothing(monkeypatch, tmp_path):
+    # A push cancels the run in progress, and that run's `completed` event still
+    # arrives: with findings that would block, and a draft it could promote.
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[a_coderabbit_review("CHANGES_REQUESTED")],
+        pull_requests=[{"number": 1}],
+        draft=True,
+        head="newer",
+    )
+
+    assert code == 0
+    # No comment about a commit nobody is waiting for, no label, no draft move
+    # and no status: the newer commit's own run decides.
+    assert [entry for entry in log if entry["method"] != "GET"] == []
+
+
+def test_a_review_event_run_does_nothing_when_it_starts(monkeypatch, tmp_path):
+    code, log = a_push_run(monkeypatch, tmp_path, run_event="pull_request_review")
+
+    assert code == 0
+    # No commit arrived, so there is nothing to read, write or decide.
+    assert log == []

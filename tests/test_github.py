@@ -97,6 +97,24 @@ def test_a_comment_the_app_did_not_write_is_not_adopted():
     assert comment["id"] == 2
 
 
+def test_the_newest_app_comment_is_the_one_that_is_read():
+    marker = "<!-- review-shepherd:decision -->"
+
+    def handler(path, params):
+        return [
+            {"id": 1, "user": {"login": "review-shepherd[bot]"}, "body": marker},
+            {"id": 2, "user": {"login": "mallory"}, "body": marker},
+            {"id": 3, "user": {"login": "review-shepherd[bot]"}, "body": marker},
+        ]
+
+    comment = github.find_comment(
+        FakeClient(handler), "o/r", 1, marker, "review-shepherd[bot]"
+    )
+
+    # The state lives in the newest one: an older comment is history.
+    assert comment["id"] == 3
+
+
 def test_a_marker_with_no_app_comment_behind_it_is_no_comment():
     def handler(path, params):
         return [
