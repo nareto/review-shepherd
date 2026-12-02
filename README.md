@@ -4,7 +4,7 @@ Take every pull request from draft to merge, and send only the ones where a bug 
 
 **If you are a coding agent,** read [SETUP.md](SETUP.md) and follow it: the steps, what to ask your human, and what never to do.
 
-**If you are a human,** read the post [A shepherd for your agent PRs](https://renatobudinich.com/) first: it walks through the setup step by step. Then point your coding agent at this repository.
+**If you are a human,** read the post [A shepherd for your agent PRs](https://renatobudinich.com/shepherd/) first: it walks through the setup step by step. Then point your coding agent at this repository.
 
 ## 🚦 What it does
 
@@ -56,10 +56,8 @@ Nothing in `template/` runs here: the workflows are copied. The tests need no Gi
 
 - [SETUP.md](SETUP.md): the four steps, and what a coding agent adds.
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it works, and what it trusts.
-- The why and the what: [Drowning in agent PRs? Build less, test more, review what that matters](https://renatobudinich.com/drowning-in-agent-prs-build-less-test-more-review-what-matters/).
-- The walkthrough this repository accompanies: [A shepherd for your agent PRs: review profiles on GitHub, step by step](https://renatobudinich.com/).
-
-<!-- TODO: replace both links to the walkthrough (top and here) with the post URL once it is published. -->
+- The why and the what: [Drowning in agent PRs? Build less, test more, review what matters](https://renatobudinich.com/drowning-in-agent-prs-build-less-test-more-review-what-matters/).
+- The walkthrough this repository accompanies: [A shepherd for your agent PRs: review profiles on GitHub, step by step](https://renatobudinich.com/shepherd/).
 
 ## License
 
