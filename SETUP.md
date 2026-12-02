@@ -1,14 +1,16 @@
 # Setup
 
-Four steps. The shepherd starts in shadow mode: it labels and comments, and blocks nothing. How it works: [ARCHITECTURE.md](ARCHITECTURE.md). Coding agents: also read [For coding agents](#for-coding-agents).
+Four steps. Once the two workflows are on the default branch, the shepherd acts on every pull request: it labels, comments, moves pull requests between draft and ready, and requests reviewers. It blocks a merge only once step 4's ruleset requires its status. To try it first, see [Optional: a dry run first](#optional-a-dry-run-first). How it works: [ARCHITECTURE.md](ARCHITECTURE.md). Coding agents: also read [For coding agents](#for-coding-agents).
 
 ## For your team
 
 People only review pull requests that are not drafts. GitHub's pull request list hides drafts with `is:pr is:open draft:false`; share that filter.
 
-Agents open pull requests as drafts (`gh pr create --draft --template pull_request_template.md`). The shepherd moves any pull request back to draft while the AI review has not cleared its commit, or when someone requests changes, and promotes it once both no longer hold.
+Agents open pull requests as drafts (`gh pr create --draft --template pull_request_template.md`). The shepherd sends a ready pull request back to draft at once on every push, and keeps it a draft until every required suite passed, the AI review allows it and nobody requests changes.
 
-An owner, a member or a collaborator can comment `/skip-ai-review`, alone on a line, to waive the AI review of the pull request's current commit. A later push is reviewed again. It waives nothing else. The sticky comment says who skipped it.
+The shepherd posts a new comment whenever what it says changes, and nothing when it would repeat itself, so the pull request keeps a log. When a suite failed, or the AI review blocks, the comment opens with an @-mention of the author.
+
+An owner, a member or a collaborator can comment `/skip-ai-review`, alone on a line, to waive the AI review of the pull request's current commit. A later push is reviewed again. It waives nothing else. The shepherd's next comment says who skipped it.
 
 ## 1. Write your profiles
 
@@ -19,8 +21,9 @@ Copy `template/.github/review-profiles.yml` to `.github/review-profiles.yml`. It
 - Every glob in a `match` must exist in the repository. A typo is a profile that never fires, silently.
 - `suites` maps a name to a shell command, run in the repository root, that exits non-zero on failure. Use the repository's own narrowest commands. Every name in a `require.checks` must be a key in `suites`.
 - `skip_classifier: true` only on `docs`, whose `match` is `every_file_in` alone.
-- Keep `.github/**` and `.coderabbit.yaml` in `critical`, `ai_review: true` on every profile except `docs`, and `mode: shadow` with `everyone_needs_a_person: false` until step 4.
+- Keep `.github/**` and `.coderabbit.yaml` in `critical`, `ai_review: true` on every profile except `docs`, and `everyone_needs_a_person: false` until step 4.
 - Write `description`, `bug_cost` and `blocks_merge` on every profile, one or two sentences each. They are context sent with every review, never a condition.
+- Write each `ask_classifier` question about one thing. A yes must mean the profile applies, because a yes adds the profile and never removes one. A question with two conditions gets a vaguer answer.
 - Set `ai_reviewer`, `classifier` and `ai_review_after_tests` (step 3).
 
 ## 2. Create the GitHub App
@@ -96,7 +99,7 @@ Create one branch ruleset on the default branch:
 - **Dismiss stale approvals** on new commits.
 - **Require the status `review-shepherd/decision`**, with the App as expected source.
 - **Never require a job name from `review-check.yml`.**
-- **Required reviewers, by path.** Fires even in shadow mode.
+- **Required reviewers, by path.** Fires even in a dry run.
 
   | Paths | Team | Approvals |
   | --- | --- | --- |
@@ -128,23 +131,25 @@ gh api "repos/OWNER/REPO/rulesets/RULESET_ID" | jq '.rules[] | select(.type == "
 
 Not run against a real repository. The `PUT` replaces the whole ruleset: read the file first, then check that `integration_id` survived.
 
-Then set `mode: enforce` with `everyone_needs_a_person: true` (one `fallback_team` approval everywhere) for a month. Then loosen one profile at a time, watching its reverts.
+Then remove `dry_run: true` if you set it, and set `everyone_needs_a_person: true` (one `fallback_team` approval everywhere) for a month. Then loosen one profile at a time, watching its reverts.
 
 - **Off switch:** `everyone_needs_a_person: true`.
 - **Panic switch:** remove `review-shepherd/decision` from the ruleset's required checks.
 
-## Optional: shadow mode first
+## Optional: a dry run first
 
-Measure a baseline per profile over the last four weeks of merged pull requests: time to first review, time to merge, reverts and follow-up fixes within seven days. Then run a week of shadow mode and compare its calls with your reviewers'.
+Set `dry_run: true` in the profiles file. The shepherd then labels and comments only: nothing is promoted, demoted or requested, and its status is always green.
 
-Set the go-live bar **before** you see the data. For the profiles you loosen first: the shepherd agrees with your reviewers on at least 4 of 5 pull requests, and nothing it passed was reverted.
+Measure a baseline per profile over the last four weeks of merged pull requests: time to first review, time to merge, reverts and follow-up fixes within seven days. Then keep the dry run on for a week and compare its calls with your reviewers'.
+
+Set the go-live bar **before** you see the data. For the profiles you loosen first: the shepherd agrees with your reviewers on at least 4 of 5 pull requests, and nothing it passed was reverted. Go live by removing `dry_run: true`.
 
 ## For coding agents
 
 Install the shepherd with as little invention as possible. Do not redesign it. Done when:
 
-- steps 1 and 3 are done, `.github/review-shepherd/` is unmodified, `mode: shadow`, and the shepherd has commented on a PR;
-- you have told the human, in order, what only they can do: create the App, add its key to the environment, add the repository secrets, create the ruleset.
+- steps 1 and 3 are in a pull request, `.github/review-shepherd/` is unmodified, the profiles load and the workflows lint;
+- you have told the human, in order, what only they can do: create the App, add its key to the environment, add the repository secrets, merge the pull request, create the ruleset.
 
 ### What to ask
 
@@ -158,6 +163,7 @@ Ask in one batch.
 6. **The App.** Created, installed on this repository only, key in the `review-shepherd` environment? You cannot do this for them.
 7. **The default branch.**
 8. **A merge queue.** The shepherd does not handle `merge_group`.
+9. **A dry run first?** With `dry_run: true` the shepherd only labels and comments. Without it, it moves pull requests to draft and requests reviewers as soon as the workflows are on the default branch. Set `dry_run: true` only for a yes.
 
 ### Never do
 
@@ -170,7 +176,8 @@ Ask in one batch.
 - Never change the CodeRabbit label, the `@coderabbitai` distrust rule in `review.py`, or `review-prompt.md`.
 - Never take `.github/**` or `.coderabbit.yaml` out of `critical`, even if asked.
 - Never edit the Python in `.github/review-shepherd/`. If it lacks something, say so and stop.
-- Never create the ruleset, add repository secrets, or set `mode: enforce`. Those are the human's.
+- Never create the ruleset or add repository secrets. Those are the human's.
+- Never set or remove `dry_run` without the human's answer.
 - Never write the App key or a model key into any file, commit or PR description.
 
 ### How to validate
@@ -182,8 +189,8 @@ Ask in one batch.
   ```bash
   uv run python -c "import sys; sys.path.insert(0, '.github/review-shepherd'); import profiles; profiles.load(open('.github/review-profiles.yml').read())"
   ```
-- **Shadow mode:** open a pull request touching each profile's paths. It must get every matching label and a requirements comment, and report success.
+- **Dry run** (only if the human said yes): open a pull request touching each profile's paths. It must get every matching label and a requirements comment, report success, and stay as it is: no draft move, no reviewer request.
 - **Classifier:** a pull request with an open question must run the `classifier` job and upload a `classifier` artifact answering every question. `skip_classifier: true` or a truncated file list must run none.
 - **chief:** a profile with `ai_review: true` must upload an `ai-review` artifact. If `Install chief` or the sandbox setup fails, fix it. Do not drop the review.
 - **CodeRabbit:** no artifact. The `ai-review` label must exist and CodeRabbit must have reviewed the pull request. `reviews.path_instructions` must equal the `coderabbit-instructions` output, indented four spaces.
-- **One enforced pull request,** with the human's approval, in a scratch branch: the status is attributed to the App, a draft is promoted, an approval on an older commit stops counting.
+- **One live pull request** (no `dry_run`), with the human's approval, in a scratch branch: the status is attributed to the App, a ready pull request goes back to draft on a push, a draft is promoted only once its tests and AI review passed, an approval on an older commit stops counting.

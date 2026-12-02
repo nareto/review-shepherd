@@ -18,6 +18,9 @@
 #   ask_classifier   yes/no questions the classifier answers about the change.
 #                    One `true` answer matches; a missing answer is `false`,
 #                    and a classifier that cannot answer fails the shepherd.
+#                    A yes must mean the profile applies: a yes adds the
+#                    profile and never removes one. One condition per
+#                    question: one with two conditions gets a vaguer answer.
 #   default          the floor: applies when no condition about the PR
 #                    matched. A classifier answer alone does not remove it.
 #
@@ -113,14 +116,16 @@ classifier_threshold: 0.3
 
 # The off switch. true adds one approval from fallback_team to every profile.
 everyone_needs_a_person: false
+# Also who is asked at the round cap, when no team is short of approvals.
 fallback_team: engineers
 
 # "New to the code" looks back this far. 12 months is a convention: no study
 # backs a particular number of months.
 history_months: 12
 
-# After this many rounds of AI review with blocking findings, the shepherd stops
-# waiting on the AI and asks a person instead. Applies to both reviewers.
+# After this many commits in a row whose AI review blocks, the shepherd stops
+# waiting on the AI and asks a person instead. A commit whose review is clear,
+# or that a person skipped, resets the count. Applies to both reviewers.
 max_ai_review_rounds: 3
 
 # Suite name -> shell command. These are placeholders: point them at your own
