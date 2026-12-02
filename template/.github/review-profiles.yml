@@ -15,7 +15,6 @@
 #   any_file_in      at least one changed file matches a glob.
 #   every_file_in    every changed file matches a glob, and there is at least
 #                    one.
-#   new_to_the_code  the author is new here, or an agent opened the PR.
 #   ask_classifier   yes/no questions the classifier answers about the change.
 #                    One `true` answer matches; a missing answer is `false`,
 #                    and a classifier that cannot answer fails the shepherd.
@@ -49,7 +48,11 @@
 #                 P1 findings.
 #   approvals     {team, count, knows_the_code}, one mapping or a list of
 #                 them. Per team the highest count wins. knows_the_code asks
-#                 for someone who committed to or reviewed those paths.
+#                 for someone who committed to those paths; when nobody has,
+#                 any member of the team counts and the comment says so.
+#   if_author_is_new  the same three keys again, for a pull request whose
+#                     author is new to the changed files' folders. Merged
+#                     into the union like the rest of that profile.
 #
 # Two AI steps, with a setting and a job each:
 #   ai_reviewer        `coderabbit` or `chief`: who finds the bugs. Unset means
@@ -81,9 +84,9 @@
 # Globs: `*` matches within one path segment, `**` across segments, so
 # `**/*.md` also matches README.md. Paths are repo-relative.
 #
-# "New to the code" comes from the GitHub API, not git log: the author's
-# commits on the changed files' directories and the merged PRs they reviewed,
-# within `history_months`. A PR from a login in `agents`, or any bot, is new.
+# "New to the code" comes from the GitHub API, not git log: an author is new
+# when they have no commit in any changed file's folder within
+# `history_months`. Nothing else makes an author new.
 
 # shadow: label and comment on every PR, block nothing.
 # enforce: post the required status, promote drafts, ask reviewers.
@@ -118,13 +121,6 @@ history_months: 12
 # After this many rounds of AI review with blocking findings, the shepherd stops
 # waiting on the AI and asks a person instead. Applies to both reviewers.
 max_ai_review_rounds: 3
-
-# Logins that count as an agent opening a PR on its own, whatever their git
-# author says. Any `*[bot]` account counts too.
-agents:
-  - claude[bot]
-  - copilot-swe-agent
-  - codex
 
 # Suite name -> shell command. These are placeholders: point them at your own
 # test targets. The commands come from this file on the base branch, so a PR
@@ -161,6 +157,11 @@ profiles:
       checks: [unit, invariants, fuzz, mutation-on-diff]
       ai_review: true
       approvals: {team: protocol, count: 2}
+      # A new author's change to this code needs two protocol approvals that
+      # know it, not two from anyone: per team the higher count wins, so the
+      # two above stand and both approvals have to know the code.
+      if_author_is_new:
+        approvals: {team: protocol, count: 1, knows_the_code: true}
 
   user-facing:
     description: "What a user sees and what they sign: the web app, the wallet and the mobile app."
@@ -182,19 +183,6 @@ profiles:
         - {team: frontend, count: 1}
         - {team: qa, count: 1}
 
-  new-to-the-code:
-    description: "The author is new here, or an agent opened the pull request on its own."
-    bug_cost: "Unfamiliar code with no history on these paths: the mistakes are the ones nobody on the team would make."
-    blocks_merge: "Missing tests for the new behavior, or a change whose context is not explained."
-    match:
-      new_to_the_code: true
-    require:
-      checks: [unit, types, lint]
-      ai_review: true
-      # `engineers` holds every engineer with write access; knows_the_code asks
-      # for one of them who has committed to or reviewed these paths before.
-      approvals: {team: engineers, count: 1, knows_the_code: true}
-
   standard:
     description: "Everything else: the floor for a pull request no other profile matched."
     bug_cost: "A bug stays inside this repository and a revert takes it away."
@@ -204,6 +192,10 @@ profiles:
     require:
       checks: [unit, types, lint]
       ai_review: true
+      # A new author's PR gets a person who has committed to these folders:
+      # `engineers` holds every engineer with write access.
+      if_author_is_new:
+        approvals: {team: engineers, count: 1, knows_the_code: true}
 
   docs:
     description: "Documentation only: no code ships from this pull request."

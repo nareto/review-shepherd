@@ -8,11 +8,14 @@ People only review pull requests that are not drafts. GitHub's pull request list
 
 Agents open pull requests as drafts (`gh pr create --draft --template pull_request_template.md`). The shepherd moves any pull request back to draft while the AI review has not cleared its commit, or when someone requests changes, and promotes it once both no longer hold.
 
+An owner, a member or a collaborator can comment `/skip-ai-review`, alone on a line, to waive the AI review of the pull request's current commit. A later push is reviewed again. It waives nothing else. The sticky comment says who skipped it.
+
 ## 1. Write your profiles
 
 Copy `template/.github/review-profiles.yml` to `.github/review-profiles.yml`. Its header comments are the format reference.
 
-- Keep the five profiles: `critical`, `user-facing`, `new-to-the-code`, `standard` (the `default`), `docs`.
+- Keep the four profiles: `critical`, `user-facing`, `standard` (the `default`), `docs`.
+- Keep `if_author_is_new` on `standard` and `critical`: an author with no commit in the changed files' folders gets the extra approval.
 - Every glob in a `match` must exist in the repository. A typo is a profile that never fires, silently.
 - `suites` maps a name to a shell command, run in the repository root, that exits non-zero on failure. Use the repository's own narrowest commands. Every name in a `require.checks` must be a key in `suites`.
 - `skip_classifier: true` only on `docs`, whose `match` is `every_file_in` alone.
@@ -147,7 +150,7 @@ Install the shepherd with as little invention as possible. Do not redesign it. D
 
 Ask in one batch.
 
-1. **Teams.** Which own which paths, who is in each, approvals each needs, and which holds every engineer with write access (`new-to-the-code` and the off switch use it). A wrong slug reads as "nobody approved".
+1. **Teams.** Which own which paths, who is in each, approvals each needs, and which holds every engineer with write access (`if_author_is_new` and the off switch use it). A wrong slug reads as "nobody approved".
 2. **Paths and cost.** Which directories are expensive when buggy, user-facing, or docs only.
 3. **Suites.** The exact command and run time of each.
 4. **AI reviewer.** CodeRabbit or `chief`? After the tests (default) or alongside (`ai_review_after_tests: false`)?

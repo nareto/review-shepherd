@@ -1,12 +1,13 @@
-"""What the AI reviewer is told, and when its verdict cannot be counted.
+"""What the AI reviewer is told, when its verdict cannot be counted, and who may waive it.
 
 Pure functions: no network, no files. `context` builds the section both
 reviewers get from the profiles on the base branch, `render_prompt` fills the
 shepherd's review prompt with it for chief, `path_instructions` writes the
-per-path instructions CodeRabbit reads from the repository's configuration, and
+per-path instructions CodeRabbit reads from the repository's configuration,
 `untrusted_reasons` is the distrust rule: CodeRabbit lets anyone who can comment
 ask for a review with settings of their own, and a review nobody can vouch for
-counts for nothing.
+counts for nothing. `asks_to_skip` and `skip_refusal` are the manual override:
+which comment waives the AI review of a commit, and who has the role to do it.
 """
 from __future__ import annotations
 
@@ -31,6 +32,13 @@ INSTRUCTIONS_HEADER = (
     "not a condition: what the code is about, what a bug here costs, and what "
     "stops the merge."
 )
+# The command a person comments to waive the AI review of the pull request's
+# current head commit, alone on a line.
+SKIP_COMMAND = "/skip-ai-review"
+# The comment associations with a real role on the repository: an owner, a
+# member of the organization, or a collaborator. A contributor's command is
+# ignored.
+SKIP_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 
 
 def context(config, plan, *, answers=None, tests=None, suites_passed=None):
@@ -169,6 +177,35 @@ def untrusted_reasons(comments, *, description=""):
     if OVERRIDE in description:
         reasons.append(f"the pull request description carries a `{OVERRIDE}` block")
     return reasons
+
+
+def asks_to_skip(body):
+    """Is `/skip-ai-review` alone on a line of the comment, outside a code block?
+
+    A line in a fenced code block, or one that only mentions the command inside
+    a sentence or a quotation, is documentation or talk about it, not a request.
+    """
+    fenced = False
+    for line in (body or "").splitlines():
+        if line.strip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced and line.strip() == SKIP_COMMAND:
+            return True
+    return False
+
+
+def skip_refusal(comment):
+    """Why this commenter may not waive the AI review, or None when they may.
+
+    Only a person with a real role on the repository may: an owner, a member or
+    a collaborator, the pull request's author included. Nothing else decides:
+    agents push under their developer's account, so a bot login says nothing
+    about who wrote the change.
+    """
+    login = ((comment.get("user") or {}).get("login") or "").strip()
+    if comment.get("author_association") not in SKIP_ASSOCIATIONS:
+        return f"@{login} is not an owner, a member or a collaborator of this repository"
+    return None
 
 
 def _globs(config, name):

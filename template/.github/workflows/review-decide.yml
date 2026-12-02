@@ -7,6 +7,13 @@
 # once per head commit, which is what starts a review: the App holds
 # `issues: write` for its labels, so the write is attributed to the App.
 #
+# `issue_comment` runs it too, from the default branch, for the one command it
+# handles: `/skip-ai-review`, which waives the AI review of the pull request's
+# current commit. It cannot be reached through review-check: a workflow started
+# by `issue_comment` has the default branch as its head, and the `workflow_run`
+# after it would have no pull request to find. The environment's branch rule
+# still allows this run, because `issue_comment` runs on the default branch.
+#
 # Copy to .github/workflows/review-decide.yml. The name in `workflows:` must
 # match the `name:` of review-check.yml.
 name: review-decide
@@ -15,23 +22,37 @@ on:
   workflow_run:
     workflows: [review-check]
     types: [completed]
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  # One decision per head commit. A review event re-triggers this for the same
-  # commit, and only a run that starts later has seen the later reviews, so
-  # cancel the older run: the writer that survives is the one with the freshest
-  # facts, and it rewrites the same `review-shepherd/decision` context. A
-  # cancelled run posts no status, so the context keeps its previous state until
-  # the newer run sets it.
-  group: review-decide-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: true
+  # One decision per pull request at a time. Both triggers write the same sticky
+  # comment and the same commit status, and the comment carries the state the
+  # next run reads (the commits that blocked, the ones CodeRabbit was labelled
+  # for, the ones a person waived), so two runs that see different state must
+  # not overlap. Keyed by head commit, a comment run and the `workflow_run` for
+  # the same commit would be different groups, and the later writer would
+  # overwrite a waiver it never saw. So both key by pull request and a run that
+  # starts while another runs waits instead of cancelling it, which would drop
+  # the state the cancelled run never wrote. A `workflow_run` for a fork carries
+  # no pull request, so it falls back to its head commit.
+  group: review-decide-${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
 
 jobs:
   decide:
+    # A `workflow_run` is a finished review-check. An `issue_comment` only
+    # matters when the comment is on a pull request and mentions the command:
+    # `decide` then reads it for real, alone on a line and outside a code block,
+    # from the event file, never from a shell string.
+    if: >-
+      github.event_name == 'workflow_run' ||
+      (github.event.issue.pull_request != null &&
+       contains(github.event.comment.body, '/skip-ai-review'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # The environment holds REVIEW_SHEPHERD_APP_ID and

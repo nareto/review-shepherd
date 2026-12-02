@@ -18,12 +18,15 @@ def outcome(requirements=None, **overrides):
         "ai_reviewer": "chief",
         "reviews": [],
         "team_members": {},
+        "knows_the_code": frozenset(),
+        "anyone_knows_the_code": True,
         "author": "alice",
         "head_sha": "head",
         "rounds": 0,
         "max_ai_review_rounds": 3,
         "ai_review_after_tests": False,
         "ai_review_untrusted": (),
+        "ai_review_skipped": None,
     }
     kwargs.update(overrides)
     return evaluate.evaluate(**kwargs)
@@ -165,6 +168,64 @@ def test_an_approval_that_asks_for_someone_who_knows_the_code():
         knows_the_code={"bob"},
     )
     assert known["state"] == "success"
+
+
+def test_a_restriction_nobody_can_meet_is_waived():
+    requirements = requirement(
+        approvals={"engineers": {"count": 1, "knows_the_code": True}}
+    )
+
+    waived = outcome(
+        requirements,
+        reviews=[review("bob")],
+        team_members={"engineers": {"bob"}},
+        anyone_knows_the_code=False,
+    )
+
+    assert waived["approvals"] == {"engineers": 1}
+    assert waived["state"] == "success"
+    assert not any("who knows the code" in reason for reason in waived["reasons"])
+    assert waived["reasons"] == [
+        "approvals: nobody committed to these paths since the cut-off, so "
+        "engineers counts any member"
+    ]
+
+
+def test_the_waiver_only_names_the_teams_that_asked_for_it():
+    requirements = requirement(
+        approvals={
+            "engineers": {"count": 1, "knows_the_code": True},
+            "qa": {"count": 1, "knows_the_code": False},
+        }
+    )
+
+    result = outcome(
+        requirements,
+        team_members={"engineers": {"bob"}, "qa": {"tina"}},
+        anyone_knows_the_code=False,
+    )
+
+    assert result["approvals"] == {"engineers": 0, "qa": 0}
+    assert [reason for reason in result["reasons"] if "nobody committed" in reason] == [
+        "approvals: nobody committed to these paths since the cut-off, so "
+        "engineers counts any member"
+    ]
+
+
+def test_an_unreadable_team_gets_no_waiver_note():
+    # The team being unreadable is why nobody can approve, not the restriction.
+    requirements = requirement(
+        approvals={"engineers": {"count": 1, "knows_the_code": True}}
+    )
+
+    result = outcome(
+        requirements,
+        team_members={"engineers": None},
+        anyone_knows_the_code=False,
+    )
+
+    assert result["approvals"] == {"engineers": 0}
+    assert not any("nobody committed" in reason for reason in result["reasons"])
 
 
 def test_every_team_a_profile_names_has_to_approve():
@@ -633,3 +694,103 @@ def test_shadow_mode_reports_the_draft_reasons_but_demotes_nothing():
     assert result["promote"] is False
     assert result["demote"] is False
     assert len(result["draft_reasons"]) == 2
+
+
+# --- /skip-ai-review --------------------------------------------------------
+
+
+def test_a_skipped_ai_review_counts_as_clear():
+    result = outcome(requirement(ai_review=True), ai_review_skipped="bob")
+
+    assert result["ai_review_state"] == "skipped"
+    assert result["skipped_by"] == "bob"
+    assert result["state"] == "success"
+    assert result["failures"] == []
+    assert result["promote"] is True
+    assert result["demote"] is False
+
+
+def test_a_skipped_ai_review_still_lists_its_findings_as_advisory():
+    result = outcome(
+        requirement(ai_review=True), ai_review=ai_review_with("P0"), ai_review_skipped="bob"
+    )
+
+    assert result["state"] == "success"
+    assert result["blocking"] == []
+    assert any("advisory" in reason for reason in result["reasons"])
+
+
+def test_a_skipped_coderabbit_review_passes_even_with_changes_requested():
+    result = coderabbit_outcome(
+        a_coderabbit("CHANGES_REQUESTED"), ai_review_skipped="bob"
+    )
+
+    assert result["ai_review_state"] == "skipped"
+    assert result["state"] == "success"
+    assert result["promote"] is True
+
+
+def test_a_skipped_coderabbit_verdict_is_not_untrusted():
+    result = outcome(
+        requirement(ai_review=True),
+        ai_reviewer="coderabbit",
+        reviews=[a_coderabbit("APPROVED")],
+        ai_review_untrusted=["a comment asks CodeRabbit for a review with `--with-config`"],
+        ai_review_skipped="bob",
+    )
+
+    assert result["ai_review_state"] == "skipped"
+    assert result["state"] == "success"
+
+
+def test_a_skip_still_fails_on_a_failing_suite():
+    result = outcome(
+        requirement(checks=["unit"], ai_review=True),
+        tests={"unit": "failure"},
+        ai_review_skipped="bob",
+    )
+
+    assert result["state"] == "failure"
+    assert any("`unit` was failure" in failure for failure in result["failures"])
+
+
+def test_a_skip_still_waits_for_an_approval():
+    result = outcome(
+        requirement(
+            ai_review=True,
+            approvals={"protocol": {"count": 1, "knows_the_code": False}},
+        ),
+        ai_review_skipped="bob",
+    )
+
+    assert result["state"] == "pending"
+    assert any("protocol needs 1" in reason for reason in result["pending"])
+
+
+def test_a_persons_change_request_holds_after_a_skip():
+    result = outcome(
+        requirement(ai_review=True),
+        reviews=[review("bob", state="CHANGES_REQUESTED")],
+        ai_review_skipped="alice",
+    )
+
+    assert result["state"] == "pending"
+    assert result["promote"] is False
+    assert result["demote"] is True
+    assert "changes requested by bob" in result["pending"]
+
+
+def test_a_skip_changes_nothing_when_no_profile_asks_for_a_review():
+    result = outcome(requirement(), ai_review_skipped="bob")
+
+    assert result["ai_review_state"] == "not-required"
+    assert result["state"] == "success"
+
+
+def test_shadow_mode_records_a_skip_and_promotes_nothing():
+    result = outcome(requirement(ai_review=True), mode="shadow", ai_review_skipped="bob")
+
+    assert result["ai_review_state"] == "skipped"
+    assert result["state"] == "success"
+    assert result["promote"] is False
+    assert result["demote"] is False

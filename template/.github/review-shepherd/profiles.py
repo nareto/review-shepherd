@@ -42,7 +42,6 @@ TOP_LEVEL = {
     "fallback_team",
     "history_months",
     "max_ai_review_rounds",
-    "agents",
     "suites",
     "profiles",
 }
@@ -58,8 +57,12 @@ PROFILE_KEYS = {
 # what a bug here costs, and what the AI review should treat as stopping the
 # merge. Read as context and never as a condition: they add no requirement.
 PROSE_KEYS = ("description", "bug_cost", "blocks_merge")
-MATCH_KEYS = {"any_file_in", "every_file_in", "new_to_the_code", "ask_classifier", "default"}
-REQUIRE_KEYS = {"checks", "ai_review", "approvals"}
+MATCH_KEYS = {"any_file_in", "every_file_in", "ask_classifier", "default"}
+REQUIRE_KEYS = {"checks", "ai_review", "approvals", "if_author_is_new"}
+# What an `if_author_is_new` block takes: the same requirements, applied only to
+# a pull request whose author is new to the changed files' folders. It does not
+# nest.
+NEW_AUTHOR_KEYS = {"checks", "ai_review", "approvals"}
 APPROVAL_KEYS = {"team", "count", "knows_the_code"}
 
 
@@ -113,9 +116,6 @@ def load(text):
     if not isinstance(profiles, dict) or not profiles:
         raise ValueError("profiles must be a non-empty mapping")
 
-    agents = data.get("agents") or []
-    if not isinstance(agents, list):
-        raise ValueError("agents must be a list of GitHub logins")
     fallback_team = data.get("fallback_team")
     if fallback_team is not None and not isinstance(fallback_team, str):
         raise ValueError("fallback_team must be a team slug")
@@ -135,7 +135,6 @@ def load(text):
         "max_ai_review_rounds": _positive(
             data.get("max_ai_review_rounds", 3), "max_ai_review_rounds"
         ),
-        "agents": [str(agent).lower() for agent in agents],
         "suites": suites,
         "profiles": {},
         "profile_order": list(profiles),
@@ -199,13 +198,12 @@ def _load_match(raw, name):
         "every_file_in": _strings(
             raw.get("every_file_in", []), f"profile {name!r}'s every_file_in"
         ),
-        "new_to_the_code": bool(raw.get("new_to_the_code", False)),
         "ask_classifier": _strings(
             raw.get("ask_classifier", []), f"profile {name!r}'s ask_classifier"
         ),
         "default": is_default,
     }
-    if not any((match["any_file_in"], match["every_file_in"], match["new_to_the_code"],
+    if not any((match["any_file_in"], match["every_file_in"],
                 match["ask_classifier"], match["default"])):
         raise ValueError(f"profile {name!r}'s match has no condition")
     return match
@@ -215,35 +213,51 @@ def _load_require(raw, suites, name):
     if not isinstance(raw, dict):
         raise ValueError(f"profile {name!r} needs a require block")
     _only_keys(raw, REQUIRE_KEYS, f"profile {name!r}'s require")
-    checks = _strings(raw.get("checks", []), f"profile {name!r}'s checks")
-    unknown = [check for check in checks if check not in suites]
-    if unknown:
-        raise ValueError(
-            f"profile {name!r} requires {unknown}, which the suites map does not define"
-        )
-
-    return {
-        "checks": checks,
-        "ai_review": bool(raw.get("ai_review", False)),
-        "approvals": _load_approvals(raw.get("approvals"), name),
+    return _requirements(raw, suites, f"profile {name!r}'s require") | {
+        "if_author_is_new": _load_new_author(raw.get("if_author_is_new"), suites, name),
     }
 
 
-def _load_approvals(raw, name):
+def _load_new_author(raw, suites, name):
+    """The `if_author_is_new` block: extra requirements, or none when it is absent."""
+    if raw is None:
+        return _requirements({}, suites, f"profile {name!r}'s if_author_is_new")
+    if not isinstance(raw, dict):
+        raise ValueError(f"profile {name!r}'s if_author_is_new must be a mapping")
+    _only_keys(raw, NEW_AUTHOR_KEYS, f"profile {name!r}'s if_author_is_new")
+    return _requirements(raw, suites, f"profile {name!r}'s if_author_is_new")
+
+
+def _requirements(raw, suites, where):
+    """One `checks`/`ai_review`/`approvals` set, from a `require` or its nested block."""
+    checks = _strings(raw.get("checks", []), f"{where}'s checks")
+    unknown = [check for check in checks if check not in suites]
+    if unknown:
+        raise ValueError(
+            f"{where} requires {unknown}, which the suites map does not define"
+        )
+    return {
+        "checks": checks,
+        "ai_review": bool(raw.get("ai_review", False)),
+        "approvals": _load_approvals(raw.get("approvals"), where),
+    }
+
+
+def _load_approvals(raw, where):
     """`approvals` is one `{team, count, knows_the_code}` mapping, or a list of them."""
     if raw is None:
         return []
     approvals = []
     for wanted in raw if isinstance(raw, list) else [raw]:
         if not isinstance(wanted, dict):
-            raise ValueError(f"profile {name!r}'s approvals must be mappings")
-        _only_keys(wanted, APPROVAL_KEYS, f"profile {name!r}'s approvals")
+            raise ValueError(f"{where} approvals must be mappings")
+        _only_keys(wanted, APPROVAL_KEYS, f"{where} approvals")
         team = wanted.get("team")
         if not isinstance(team, str) or not team:
-            raise ValueError(f"profile {name!r}'s approvals need a team")
+            raise ValueError(f"{where} approvals need a team")
         count = wanted.get("count", 1)
         if not isinstance(count, int) or isinstance(count, bool) or not 0 <= count <= 10:
-            raise ValueError(f"profile {name!r}'s approval count must be 0 to 10")
+            raise ValueError(f"{where} approval count must be 0 to 10")
         approvals.append({
             "team": team,
             "count": count,
@@ -252,7 +266,7 @@ def _load_approvals(raw, name):
     return approvals
 
 
-def matched_by_facts(config, *, changed_files, new_to_the_code, files_truncated=False):
+def matched_by_facts(config, *, changed_files, files_truncated=False):
     """The profiles the facts about the pull request match, before any answer.
 
     A truncated changed-file list matches every profile: the shepherd cannot see
@@ -266,13 +280,12 @@ def matched_by_facts(config, *, changed_files, new_to_the_code, files_truncated=
         name
         for name in order
         if name != config["default_profile"]
-        and _matches(config["profiles"][name]["match"], changed_files, new_to_the_code, {})
+        and _matches(config["profiles"][name]["match"], changed_files, {})
     ]
     return matched or [config["default_profile"]]
 
 
-def classifier_questions(config, *, changed_files, new_to_the_code,
-                         files_truncated=False):
+def classifier_questions(config, *, changed_files, files_truncated=False):
     """The `ask_classifier` questions the classifier has to answer, if it runs at all.
 
     Each one is `{question, profile, profile_description}`: the classifier is
@@ -290,7 +303,6 @@ def classifier_questions(config, *, changed_files, new_to_the_code,
     matched = matched_by_facts(
         config,
         changed_files=changed_files,
-        new_to_the_code=new_to_the_code,
         files_truncated=files_truncated,
     )
     if any(config["profiles"][name]["skip_classifier"] for name in matched):
@@ -320,20 +332,19 @@ def compose(config, *, changed_files, new_to_the_code, answers=None,
     each. The order the profiles are written in decides nothing: the default
     profile is the floor for a PR that no condition about it matched, and the
     classifier's answers can add matches, never remove one. A truncated
-    changed-file list matches every profile.
+    changed-file list matches every profile. `new_to_the_code` is not a match:
+    it decides whether each matched profile's `if_author_is_new` block applies.
     """
     facts = matched_by_facts(
         config,
         changed_files=changed_files,
-        new_to_the_code=new_to_the_code,
         files_truncated=files_truncated,
     )
     chosen = set(facts)
     if not files_truncated:
         for name in config["profile_order"]:
             if name != config["default_profile"] and _matches(
-                config["profiles"][name]["match"], changed_files,
-                new_to_the_code, answers or {}
+                config["profiles"][name]["match"], changed_files, answers or {}
             ):
                 chosen.add(name)
     matched = [name for name in config["profile_order"] if name in chosen]
@@ -341,38 +352,52 @@ def compose(config, *, changed_files, new_to_the_code, answers=None,
     return {
         "matched": matched,
         "labels": [f"profile:{name}" for name in matched],
-        "requirements": merge_requirements(config, matched),
+        "requirements": merge_requirements(config, matched, new_to_the_code),
         "files_truncated": files_truncated,
     }
 
 
-def merge_requirements(config, matched):
-    """The union of the matched profiles' requirements."""
-    checks, approvals, ai_review = [], {}, False
+def merge_requirements(config, matched, new_to_the_code=False):
+    """The union of the matched profiles' requirements.
+
+    A profile's `if_author_is_new` block is one more set to merge when the
+    author is new to the changed files' folders: the same union, so a team
+    already there takes the higher count and `knows_the_code` holds if either
+    asks for it.
+    """
+    requirements = {"checks": [], "ai_review": False, "approvals": {}}
     for name in matched:
         require = config["profiles"][name]["require"]
-        for check in require["checks"]:
-            if check not in checks:
-                checks.append(check)
-        ai_review = ai_review or require["ai_review"]
-        for wanted in require["approvals"]:
-            current = approvals.setdefault(
-                wanted["team"], {"count": 0, "knows_the_code": False}
-            )
-            current["count"] = max(current["count"], wanted["count"])
-            current["knows_the_code"] = (
-                current["knows_the_code"] or wanted["knows_the_code"]
-            )
+        _merge(requirements, require)
+        if new_to_the_code:
+            _merge(requirements, require["if_author_is_new"])
 
     if config["everyone_needs_a_person"]:
         team = config["fallback_team"]
-        current = approvals.setdefault(team, {"count": 0, "knows_the_code": False})
+        current = requirements["approvals"].setdefault(
+            team, {"count": 0, "knows_the_code": False}
+        )
         current["count"] = max(current["count"], 1)
 
-    return {"checks": checks, "ai_review": ai_review, "approvals": approvals}
+    return requirements
 
 
-def _matches(match, changed_files, new_to_the_code, answers):
+def _merge(into, require):
+    for check in require["checks"]:
+        if check not in into["checks"]:
+            into["checks"].append(check)
+    into["ai_review"] = into["ai_review"] or require["ai_review"]
+    for wanted in require["approvals"]:
+        current = into["approvals"].setdefault(
+            wanted["team"], {"count": 0, "knows_the_code": False}
+        )
+        current["count"] = max(current["count"], wanted["count"])
+        current["knows_the_code"] = (
+            current["knows_the_code"] or wanted["knows_the_code"]
+        )
+
+
+def _matches(match, changed_files, answers):
     if any(glob_match(pattern, path) for pattern in match["any_file_in"]
            for path in changed_files):
         return True
@@ -380,8 +405,6 @@ def _matches(match, changed_files, new_to_the_code, answers):
         any(glob_match(pattern, path) for pattern in match["every_file_in"])
         for path in changed_files
     ):
-        return True
-    if match["new_to_the_code"] and new_to_the_code:
         return True
     return any(answers.get(question) is True for question in match["ask_classifier"])
 
@@ -416,7 +439,7 @@ def _glob(pattern):
 
 
 def is_bot(login, user_type="User"):
-    """Bots never count as a person, and never count as someone who knows the code."""
+    """Bots never count as a person, and are never asked to review."""
     return user_type == "Bot" or login.endswith("[bot]")
 
 

@@ -10,9 +10,11 @@ class FakeClient:
         self.handler = handler
         self.calls = []
 
-    def get(self, path, **params):
-        self.calls.append((path, params))
-        return self.handler(path, params)
+    # The first parameter is `endpoint`, not `path`: a commit lookup takes a
+    # query parameter called `path`, and Python would bind both to one name.
+    def get(self, endpoint, **params):
+        self.calls.append((endpoint, params))
+        return self.handler(endpoint, params)
 
 
 def test_the_run_payload_names_the_pull_request():
@@ -209,4 +211,41 @@ def test_a_label_the_pull_request_does_not_have_is_only_added():
     assert [call[0] for call in client.calls] == ["GET", "POST"]
     assert client.calls[-1] == (
         "POST", "/repos/o/r/issues/1/labels", {"labels": ["ai-review"]}
+    )
+
+
+# --- who knows these folders ------------------------------------------------
+
+
+def test_a_commit_in_any_one_of_the_folders_says_someone_knows_them():
+    seen = []
+
+    def handler(path, params):
+        seen.append(params["path"])
+        assert params["author"] is None
+        return [{"sha": "one"}] if params["path"] == "wallet" else []
+
+    client = FakeClient(handler)
+
+    assert github.committed_since(client, "o/r", ["contracts", "wallet"], "2026-01-01")
+    assert seen == ["contracts", "wallet"]
+
+
+def test_no_commit_in_the_folders_is_no_history():
+    assert not github.committed_since(
+        FakeClient(lambda path, params: []), "o/r", ["contracts"], "2026-01-01"
+    )
+
+
+def test_the_commit_lookup_can_ask_for_one_author():
+    def handler(path, params):
+        return [{"sha": "one"}] if params["author"] == "bob" else []
+
+    client = FakeClient(handler)
+
+    assert github.committed_since(
+        client, "o/r", ["contracts"], "2026-01-01", author="bob"
+    )
+    assert not github.committed_since(
+        client, "o/r", ["contracts"], "2026-01-01", author="alice"
     )

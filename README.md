@@ -11,9 +11,9 @@ Take every pull request from draft to merge, and send only the ones where a bug 
 Every pull request goes through these stages. A stage runs only when the pull request's profiles ask for it.
 
 1. **Draft PR.** Your agent opens the pull request as a draft.
-2. **Match.** The shepherd labels it with every profile its paths, its author and a classifier's answers match.
+2. **Match.** The shepherd labels it with every profile its paths and a classifier's answers match.
 3. **Tests.** It runs the test suites those profiles require.
-4. **AI review.** CodeRabbit or chief reviews the change. Blocking findings fail the check and put the pull request back to draft.
+4. **AI review.** CodeRabbit or chief reviews the change. Blocking findings fail the check and put the pull request back to draft. A person with a role on the repository can waive it for the current commit with `/skip-ai-review`.
 5. **Human review, only if a profile needs one.** The draft is promoted, and the shepherd asks someone from the right team who has worked on those paths.
 6. **Merge.** When every requirement is met, it posts the one status your ruleset requires.
 

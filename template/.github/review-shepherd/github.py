@@ -175,8 +175,13 @@ def team_members(client, org, team):
     return {member["login"] for member in members}
 
 
-def author_committed(client, repo, directories, author, since):
-    """Did the author commit to these directories since the cut-off?"""
+def committed_since(client, repo, directories, since, author=None):
+    """Did anyone, or `author`, commit to these directories since the cut-off?
+
+    The commit history is the only thing that says someone knows these paths:
+    it is per directory, so committing elsewhere does not count, and reviewing
+    a merged pull request somewhere does not either.
+    """
     for directory in directories:
         commits = client.get(
             f"/repos/{repo}/commits",
@@ -188,20 +193,6 @@ def author_committed(client, repo, directories, author, since):
         if commits:
             return True
     return False
-
-
-def author_reviewed(client, repo, author, since):
-    """Did the author review a merged PR in this repository since the cut-off?
-
-    The search API has no path filter, so this is repository-wide: it can only
-    make the author look more familiar than they are for one directory.
-    """
-    answer = client.get(
-        "/search/issues",
-        q=f"repo:{repo} is:pr is:merged reviewed-by:{author} merged:>={since}",
-        per_page=1,
-    )
-    return (answer or {}).get("total_count", 0) > 0
 
 
 def completed_run(client, repo, workflow_file, head_sha, event):

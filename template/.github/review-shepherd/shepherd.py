@@ -9,7 +9,9 @@ the base branch with that context. `coderabbit-instructions` prints the
 per-path instructions CodeRabbit reads, generated from the profiles. `decide`
 runs from the default branch in the privileged workflow, reads the first
 workflow's artifacts as data, starts a CodeRabbit review with a label when the
-profiles want one, and posts `review-shepherd/decision`.
+profiles want one, and posts `review-shepherd/decision`. It runs for a finished
+`review-check` run and for a `/skip-ai-review` comment, which waives the AI
+review of the pull request's current commit.
 
 All of them are run as `python .github/review-shepherd/shepherd.py <command>`, so
 this directory is on `sys.path` and the modules next to it import as plain
@@ -40,8 +42,8 @@ CLASSIFIER_OUTPUT = "classifier.json"
 # `.coderabbit.yaml` lists it under `auto_review.labels`: the two have to match,
 # or no review starts and the pull request waits for one nobody asked for.
 AI_REVIEW_LABEL = "ai-review"
-# The reviewer search checks this many team members for a history here: the
-# search API allows 30 requests a minute and each check is one.
+# The reviewer search checks this many team members for a commit on these
+# paths: each check is one commit lookup per changed folder.
 FAMILIAR_LOOKUPS = 6
 DESCRIPTION_LIMIT = 140
 
@@ -113,7 +115,6 @@ def cmd_plan(args):
     questions = profiles.classifier_questions(
         config,
         changed_files=files,
-        new_to_the_code=new_to_the_code,
         files_truncated=truncated,
     )
     answers = _answers(args.answers)
@@ -243,30 +244,60 @@ def cmd_coderabbit_instructions(args):
 
 
 def cmd_decide(args):
-    event = _read_json(os.environ["GITHUB_EVENT_PATH"])["workflow_run"]
-    repo = event["repository"]["full_name"]
+    payload = _read_json(os.environ["GITHUB_EVENT_PATH"])
+    if os.environ.get("GITHUB_EVENT_NAME") == "issue_comment":
+        event = payload
+        comment = event["comment"]
+    else:
+        event = payload["workflow_run"]
+        comment = None
+    if comment is not None and not review.asks_to_skip(comment.get("body") or ""):
+        # The workflow's `if` only starts this job for a comment that mentions
+        # the command; the rule is the command alone on a line, so a comment
+        # that merely talks about it decides nothing.
+        print(f"no {review.SKIP_COMMAND} command in the comment; nothing to decide")
+        return 0
+    repo = (payload.get("repository") or event.get("repository") or {})["full_name"]
     org = repo.split("/")[0]
-    head_sha = event["head_sha"]
-    target_url = event.get("html_url")
     reader = github.Client(os.environ["GITHUB_TOKEN"])
     writer = github.Client(os.environ["REVIEW_SHEPHERD_TOKEN"])
 
-    head_repository = event.get("head_repository") or {}
-    number = github.find_pull_number(
-        reader,
-        repo,
-        head_sha,
-        event.get("pull_requests") or [],
-        head_owner=(head_repository.get("owner") or {}).get("login"),
-        head_branch=event.get("head_branch"),
-    )
-    if number is None:
-        # No pull request, no status, so a required status stays missing and the
-        # pull request stays blocked: fail loudly rather than look successful.
-        print(f"no pull request for {head_sha}; no status posted, so the PR stays blocked")
-        return 1
+    if comment is not None:
+        # A command on a pull request: its number is in the event, and the head
+        # commit it waives is the one the pull request has now.
+        issue = event["issue"]
+        if not issue.get("pull_request"):
+            print(f"#{issue.get('number')} is not a pull request; nothing to decide")
+            return 1
+        number = issue["number"]
+        pull_request = github.pull(reader, repo, number)
+        head_sha = (pull_request.get("head") or {}).get("sha") or ""
+        if not head_sha:
+            print(f"no head commit for {repo}#{number}; no status posted")
+            return 1
+        target_url = comment.get("html_url")
+    else:
+        head_sha = event["head_sha"]
+        target_url = event.get("html_url")
+        head_repository = event.get("head_repository") or {}
+        number = github.find_pull_number(
+            reader,
+            repo,
+            head_sha,
+            event.get("pull_requests") or [],
+            head_owner=(head_repository.get("owner") or {}).get("login"),
+            head_branch=event.get("head_branch"),
+        )
+        if number is None:
+            # No pull request, no status, so a required status stays missing and
+            # the pull request stays blocked: fail loudly rather than look
+            # successful.
+            print(
+                f"no pull request for {head_sha}; no status posted, so the PR stays blocked"
+            )
+            return 1
+        pull_request = github.pull(reader, repo, number)
 
-    pull_request = github.pull(reader, repo, number)
     if pull_request.get("state") != "open":
         print(f"{repo}#{number} is {pull_request.get('state')}; nothing to enforce")
         return 0
@@ -281,6 +312,36 @@ def cmd_decide(args):
         _fail(writer, repo, head_sha, f"{CONFIG_PATH} is invalid: {error}")
         return 0
 
+    # The comment is adopted only when the App wrote it: a person can comment the
+    # marker, and the shepherd cannot edit a comment it does not own. The login
+    # comes from the token action's `app-slug` output, not from the API: an
+    # installation token cannot read `/user`.
+    bot = os.environ.get("REVIEW_SHEPHERD_BOT", "").strip()
+    if not bot:
+        _fail(writer, repo, head_sha, "REVIEW_SHEPHERD_BOT is not set")
+        return 0
+    state = _state(github.find_comment(reader, repo, number, MARKER, bot))
+    blocking_shas = state["blocking_shas"]
+    triggered = state["triggered"]
+
+    # A `/skip-ai-review` comment waives the AI review of the commit it was
+    # processed for. Only the command's own event can add a waiver: the head
+    # commit a later decide run sees may be a new one, which has to be reviewed.
+    skipped = state["skipped"]
+    ignored = []
+    if comment is not None:
+        login = ((comment.get("user") or {}).get("login") or "").strip()
+        refusal = review.skip_refusal(comment)
+        if refusal is None:
+            skipped = {**skipped, head_sha: login}
+            print(f"@{login} waived the AI review of {head_sha[:7]}")
+        else:
+            ignored.append(
+                f"`{review.SKIP_COMMAND}` from @{login} was ignored: {refusal}"
+            )
+            print(ignored[-1])
+    skipped_by = skipped.get(head_sha)
+
     files, truncated = github.changed_files(reader, repo, number)
     ai_review, tests, classified = _run_outputs(reader, repo, head_sha)
     new_to_the_code = _new_to_the_code(reader, repo, config, pull_request, files)
@@ -289,7 +350,6 @@ def cmd_decide(args):
     questions = profiles.classifier_questions(
         config,
         changed_files=files,
-        new_to_the_code=new_to_the_code,
         files_truncated=truncated,
     )
     answers, unanswered = _classifier_answers(classified, questions)
@@ -321,7 +381,9 @@ def cmd_decide(args):
 
     # Only a profile that asks for someone who knows the code pays for this, and
     # only the pull request's own reviewers can approve it: who among them has
-    # worked on these paths before is the check every such approval applies.
+    # committed to these paths is the check every such approval applies. When
+    # nobody has, that approval asks for something nobody can give, so the
+    # restriction is waived in the evaluation.
     asked = {
         team for team, wanted in requirements["approvals"].items() if wanted["knows_the_code"]
     }
@@ -329,6 +391,14 @@ def cmd_decide(args):
     reviewers = {(review.get("user") or {}).get("login") or "" for review in reviews}
     known = _who_knows_the_code(
         reader, repo, sorted({login.lower() for login in reviewers} & members), files, config
+    )
+    # Nobody can know code nobody committed to. The author's own history has
+    # already answered it when they are not new, so the check is only needed
+    # for a new author and only when a team asks for someone who knows the code.
+    anyone = (
+        _anyone_knows_the_code(reader, repo, files, config)
+        if asked and new_to_the_code
+        else True
     )
 
     def decide(blocking_shas, untrusted=()):
@@ -345,28 +415,19 @@ def cmd_decide(args):
             rounds=len(blocking_shas),
             max_ai_review_rounds=config["max_ai_review_rounds"],
             knows_the_code=known,
+            anyone_knows_the_code=anyone,
             ai_review_after_tests=config["ai_review_after_tests"],
             ai_review_untrusted=untrusted,
+            ai_review_skipped=skipped_by,
         )
 
-    # The comment is adopted only when the App wrote it: a person can comment the
-    # marker, and the shepherd cannot edit a comment it does not own. The login
-    # comes from the token action's `app-slug` output, not from the API: an
-    # installation token cannot read `/user`.
-    bot = os.environ.get("REVIEW_SHEPHERD_BOT", "").strip()
-    if not bot:
-        _fail(writer, repo, head_sha, "REVIEW_SHEPHERD_BOT is not set")
-        return 0
-    comment = github.find_comment(reader, repo, number, MARKER, bot)
-    state = _state(comment)
-    blocking_shas = state["blocking_shas"]
-    triggered = state["triggered"]
-
-    untrusted = _untrusted(reader, repo, number, pull_request, asks_coderabbit)
+    untrusted = [] if skipped_by else _untrusted(
+        reader, repo, number, pull_request, asks_coderabbit
+    )
     # Once per head commit, and only when CodeRabbit has not decided on it: the
     # label starts one review of the code, so a second one buys nothing.
     if asks_coderabbit and _should_trigger(
-        config, requirements, tests, reviews, head_sha, triggered
+        config, requirements, tests, reviews, head_sha, triggered, skipped_by
     ):
         github.relabel(writer, repo, number, AI_REVIEW_LABEL)
         triggered = triggered + [head_sha]
@@ -381,7 +442,8 @@ def cmd_decide(args):
     github.set_labels(writer, repo, number, plan["labels"])
     github.upsert_comment(
         writer, repo, number, MARKER,
-        _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas, triggered),
+        _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas,
+                 triggered=triggered, skipped=skipped, ignored=ignored),
         bot,
     )
 
@@ -453,14 +515,15 @@ def _untrusted(reader, repo, number, pull_request, asks_coderabbit):
     )
 
 
-def _should_trigger(config, requirements, tests, reviews, head_sha, triggered):
+def _should_trigger(config, requirements, tests, reviews, head_sha, triggered, skipped=None):
     """Whether the shepherd adds the label that starts a CodeRabbit review.
 
     Shadow mode labels too: CodeRabbit's approval blocks nothing by itself, and a
     shadow comment that says what CodeRabbit found is worth more than one that
-    says it never looked.
+    says it never looked. A commit whose AI review a person waived gets no
+    review: nobody is waiting for that verdict.
     """
-    if head_sha in triggered:
+    if head_sha in triggered or skipped:
         return False
     decision = evaluate.coderabbit_decision(reviews)
     if decision is not None and decision.get("commit_id") == head_sha:
@@ -501,7 +564,7 @@ def _ask_a_person(reader, writer, repo, config, plan, result, pull_request, file
 
 
 def _pick_reviewer(client, repo, teams, short, files, config, author, asked_again=()):
-    """A team member who has committed to or reviewed these paths, least loaded first.
+    """A team member who has committed to these paths, least loaded first.
 
     Someone who asked for changes on an earlier commit comes first, so the
     conversation continues with them instead of starting over with a new
@@ -543,34 +606,51 @@ def _change_requests_before(reviews, author, head_sha):
     )
 
 
+def _directories(files):
+    """The changed files' folders, the most a history lookup checks."""
+    return sorted({os.path.dirname(path) or path for path in files})[:10]
+
+
 def _who_knows_the_code(client, repo, logins, files, config):
-    """Which of `logins` have committed to or reviewed these paths before."""
-    since = _cut_off(config)
-    lookups = sorted({os.path.dirname(path) or path for path in files})[:10]
+    """Which of `logins` have committed to these folders since the cut-off.
+
+    The commit history is the only thing that says someone knows these paths:
+    reviewing a merged pull request elsewhere says nothing about them.
+    """
+    directories = _directories(files)
     return {
         login.lower()
         for login in logins
-        if github.author_committed(client, repo, lookups, login, since)
-        or github.author_reviewed(client, repo, login, since)
+        if github.committed_since(client, repo, directories, _cut_off(config), author=login)
     }
 
 
+def _anyone_knows_the_code(client, repo, files, config):
+    """Has anybody committed to these folders since the cut-off?
+
+    When nobody has, an approval that asks for someone who knows the code asks
+    for something nobody can give, and the restriction is waived instead.
+    """
+    return github.committed_since(client, repo, _directories(files), _cut_off(config))
+
+
 def _new_to_the_code(client, repo, config, pull_request, files):
-    """Is the author new here? An agent that opened the pull request on its own is."""
-    author = pull_request["user"]
-    login = author["login"]
-    if profiles.is_bot(login.lower(), author.get("type", "User")) or (
-        login.lower() in config["agents"]
-    ):
-        return True
-    return not _who_knows_the_code(client, repo, [login], files, config)
+    """Is the author new here? Only their commits on these paths say."""
+    return not _who_knows_the_code(
+        client, repo, [pull_request["user"]["login"]], files, config
+    )
 
 
 # --- the comment and the status -------------------------------------------
 
 
 def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas,
-             triggered=()):
+             triggered=(), skipped=None, ignored=()):
+    state = {
+        "blocking_shas": blocking_shas,
+        "triggered": list(triggered),
+        "skipped": dict(skipped or {}),
+    }
     requirements = plan["requirements"]
     labels = ", ".join(f"`{label}`" for label in plan["labels"])
     lines = [
@@ -588,7 +668,7 @@ def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas,
     for suite in requirements["checks"]:
         lines.append(f"| Tests: `{suite}` | {(tests or {}).get(suite, 'did not run')} |")
     if requirements["ai_review"]:
-        lines.append(f"| AI review | {_ai_review_cell(config, result)} |")
+        lines.append(f"| AI review | {_ai_review_cell(config, result, head_sha)} |")
     for team, wanted in requirements["approvals"].items():
         lines.append(
             f"| {wanted['count']} approval(s) from `{team}` | "
@@ -596,6 +676,9 @@ def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas,
         )
     if not (requirements["checks"] or requirements["approvals"]):
         lines.append("| Nothing | merges when the other checks pass |")
+
+    if ignored:
+        lines += ["", *[f"- {message}" for message in ignored]]
 
     if result["draft_reasons"]:
         verb = (
@@ -631,8 +714,7 @@ def _comment(config, plan, result, tests, ai_review, head_sha, blocking_shas,
         f"<sub>Evaluated `{head_sha}`. `review-shepherd/decision` is this "
         "shepherd's only status.</sub>",
         "",
-        f"{STATE_MARKER} "
-        f"{json.dumps({'blocking_shas': blocking_shas, 'triggered': list(triggered)})} -->",
+        f"{STATE_MARKER} {json.dumps(state)} -->",
     ]
     return "\n".join(lines)
 
@@ -655,9 +737,11 @@ def _describe(config, plan, result):
     return (result["failures"] or result["pending"] or result["reasons"] or ["blocked"])[0]
 
 
-def _ai_review_cell(config, result):
+def _ai_review_cell(config, result, head_sha):
     """The AI review's row in the comment: why it passed, or where it is stuck."""
     state = result["ai_review_state"]
+    if state == "skipped":
+        return f"skipped by @{result['skipped_by']} for {head_sha[:7]}"
     if state == "missing":
         return "missing: the shepherd fails closed"
     if state == "invalid":
@@ -690,12 +774,13 @@ def _reviewer_name(config):
 
 
 def _state(comment):
-    """The shepherd's memory across runs: which commits blocked, which it labelled.
+    """The shepherd's memory across runs: which commits blocked, which it labelled,
+    which a person waived.
 
     It lives in the sticky comment the App wrote, next to the marker, so only the
     App's own comment is ever read: a person can comment the marker too.
     """
-    state = {"blocking_shas": [], "triggered": []}
+    state = {"blocking_shas": [], "triggered": [], "skipped": {}}
     body = (comment or {}).get("body") or ""
     start = body.find(STATE_MARKER)
     if start < 0:
@@ -712,6 +797,12 @@ def _state(comment):
     triggered = payload.get("triggered")
     if isinstance(triggered, list):
         state["triggered"] = [sha for sha in triggered if isinstance(sha, str)]
+    skipped = payload.get("skipped")
+    if isinstance(skipped, dict):
+        state["skipped"] = {
+            sha: login for sha, login in skipped.items()
+            if isinstance(sha, str) and isinstance(login, str)
+        }
     return state
 
 

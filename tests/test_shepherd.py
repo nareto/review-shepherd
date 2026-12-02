@@ -113,17 +113,19 @@ def test_the_comment_round_trips_the_round_counter(config):
 
 
 def test_the_comment_names_every_matched_profile(config):
-    newcomer = profiles.compose(
-        config, changed_files=["wallet/src/Send.tsx"], new_to_the_code=True
+    plan = profiles.compose(
+        config,
+        changed_files=["wallet/src/Send.tsx", "contracts/Vault.sol"],
+        new_to_the_code=False,
     )
-    result = a_result(config, newcomer, ai_review={"findings": []})
+    result = a_result(config, plan, ai_review={"findings": []})
 
     body = shepherd._comment(
-        config, newcomer, result, {"unit": "success", "e2e-main-journeys": "success"},
+        config, plan, result, {"unit": "success", "e2e-main-journeys": "success"},
         {"findings": []}, "sha", [],
     )
 
-    assert "## review shepherd: `profile:user-facing`, `profile:new-to-the-code`" in body
+    assert "## review shepherd: `profile:critical`, `profile:user-facing`" in body
 
 
 def test_the_comment_fails_closed_on_a_missing_ai_review(config, template_text):
@@ -190,14 +192,16 @@ def test_shadow_mode_says_what_it_would_require(config):
 
 def test_shadow_mode_names_every_matched_profile(config):
     plan = profiles.compose(
-        config, changed_files=["wallet/src/Send.tsx"], new_to_the_code=True
+        config,
+        changed_files=["wallet/src/Send.tsx", "contracts/Vault.sol"],
+        new_to_the_code=False,
     )
     result = a_result(config, plan)
 
     description = shepherd._describe(config, plan, result)
 
+    assert "profile:critical" in description
     assert "profile:user-facing" in description
-    assert "profile:new-to-the-code" in description
     assert len(description) <= 140
 
 
@@ -228,12 +232,14 @@ def test_enforce_mode_names_every_matched_profile_when_everything_is_met(
 ):
     enforce = profiles.load(template_text.replace("mode: shadow", "mode: enforce"))
     plan = profiles.compose(
-        enforce, changed_files=["docs/setup.md"], new_to_the_code=True
+        enforce,
+        changed_files=["wallet/src/Send.tsx", "contracts/Vault.sol"],
+        new_to_the_code=False,
     )
 
     description = shepherd._describe(enforce, plan, {"state": "success"})
 
-    assert description == "all requirements met (profile:new-to-the-code, profile:docs)"
+    assert description == "all requirements met (profile:critical, profile:user-facing)"
 
 
 class FakeApi:
@@ -255,8 +261,6 @@ class FakeApi:
             return [{"filename": "contracts/Vault.sol"}]
         if endpoint.endswith("/commits"):
             return []
-        if endpoint == "/search/issues":
-            return {"total_count": 0}
         raise AssertionError(endpoint)
 
 
@@ -305,8 +309,8 @@ def test_plan_writes_the_matrix_the_questions_and_the_ai_review_decision(
     assert json.loads(written["suites"]) == suites
     assert "invariants" in suites and "mutation-on-diff" in suites
     assert all(entry["command"].startswith("make ") for entry in matrix["include"])
-    # `contracts/**` matched, `new_to_the_code` matched, so only the user-facing
-    # question is still open.
+    # `contracts/**` matched the critical profile, so the only question left is
+    # the user-facing one.
     assert [item["question"] for item in json.loads(written["questions"])] == [
         "Does this change what a user sees or what they sign?"
     ]
@@ -461,7 +465,11 @@ def test_classify_refuses_when_the_classifier_is_claude(monkeypatch, tmp_path):
 
 
 def fake_api(monkeypatch, responses, downloads=None):
-    """Patch github.Client with a fake that answers by endpoint suffix and logs calls."""
+    """Patch github.Client with a fake that answers by endpoint suffix and logs calls.
+
+    An answer may be a callable, which receives the query parameters: the commit
+    lookups are the same endpoint and differ only in `author`.
+    """
     log = []
 
     class FakeGithub:
@@ -469,10 +477,13 @@ def fake_api(monkeypatch, responses, downloads=None):
             self.token = token
 
         def get(self, endpoint, **params):
-            log.append({"method": "GET", "token": self.token, "endpoint": endpoint})
+            log.append(
+                {"method": "GET", "token": self.token, "endpoint": endpoint,
+                 "params": params}
+            )
             for suffix, answer in responses.items():
                 if endpoint.endswith(suffix):
-                    return answer
+                    return answer(params) if callable(answer) else answer
             raise AssertionError(f"{self.token} GET {endpoint}")
 
         def post(self, endpoint, payload=None):
@@ -531,6 +542,26 @@ def a_change_request(login, commit="head", at="2026-11-01T01:00:00Z"):
     }
 
 
+def a_skip_comment(body=review.SKIP_COMMAND, login="bob", association="MEMBER"):
+    """The `issue_comment` payload's comment, as GitHub sends it."""
+    return {
+        "html_url": "https://github.test/comment",
+        "user": {"login": login, "type": "User"},
+        "author_association": association,
+        "body": body,
+    }
+
+
+def a_sticky(**state):
+    """The App's own comment, with the state a previous run wrote."""
+    payload = {"blocking_shas": [], "triggered": [], "skipped": {}, **state}
+    return {
+        "id": 7,
+        "user": {"login": "review-shepherd[bot]"},
+        "body": f"{shepherd.MARKER}\n\n{shepherd.STATE_MARKER} {json.dumps(payload)} -->",
+    }
+
+
 def a_zip(name, payload):
     """An artifact archive with one JSON file in it, the way GitHub serves one."""
     buffer = io.BytesIO()
@@ -543,16 +574,38 @@ def a_decide_run(monkeypatch, tmp_path, *, commits, reviews, pull_requests,
                  bot="review-shepherd[bot]", config=APPROVAL_CONFIG, draft=False,
                  ai_review=None, classified=None, tests=None, comments=(),
                  files=({"filename": "contracts/Vault.sol"},), labels=(), body="",
-                 engineers=("bob",)):
-    """Run `shepherd.py decide` end to end: the reads and writes go to the fake API."""
-    event = {
-        "workflow_run": {
-            "repository": {"full_name": "o/r"},
-            "head_sha": "head",
-            "html_url": "https://github.test/run",
-            "pull_requests": pull_requests,
+                 engineers=("bob",), comment=None, any_commits=None):
+    """Run `shepherd.py decide` end to end: the reads and writes go to the fake API.
+
+    `commits` answers a commit query filtered by author, `any_commits` the one
+    that asks whether anybody committed to the folders at all; when
+    `any_commits` is unset it is the same list, which is what the API says when
+    the author's commits are the only ones. `comment` turns the triggering event
+    into an `issue_comment`; otherwise it is a finished `workflow_run` for the
+    head commit.
+    """
+    if any_commits is None:
+        any_commits = commits
+    if comment is None:
+        event = {
+            "workflow_run": {
+                "repository": {"full_name": "o/r"},
+                "head_sha": "head",
+                "html_url": "https://github.test/run",
+                "pull_requests": pull_requests,
+            }
         }
-    }
+    else:
+        event = {
+            "action": "created",
+            "repository": {"full_name": "o/r"},
+            "issue": {
+                "number": 1,
+                "pull_request": {"url": "https://github.test/pulls/1"},
+            },
+            "comment": comment,
+        }
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_run" if comment is None else "issue_comment")
     event_path = tmp_path / "event.json"
     event_path.write_text(json.dumps(event))
 
@@ -585,8 +638,7 @@ def a_decide_run(monkeypatch, tmp_path, *, commits, reviews, pull_requests,
         "/pulls/1/files": list(files),
         "/pulls/1/reviews": reviews,
         "/pulls/1/requested_reviewers": {"users": []},
-        "/commits": commits,
-        "/search/issues": {"total_count": 0},
+        "/commits": lambda params: commits if params.get("author") else any_commits,
         "/orgs/o/teams/engineers/members": [{"login": login} for login in engineers],
         "/issues/1/labels": [{"name": label} for label in labels],
         "/issues/1/comments": list(comments),
@@ -619,15 +671,21 @@ def draft_changes(log):
 
 
 @pytest.mark.parametrize(
-    "commits, state", [([], "pending"), ([{"sha": "one"}], "success")]
+    "commits, any_commits, state",
+    [
+        ([{"sha": "one"}], [{"sha": "one"}], "success"),
+        ([], [{"sha": "one"}], "pending"),
+        ([], [], "success"),
+    ],
 )
 def test_decide_counts_an_approval_from_someone_who_knows_the_code(
-    monkeypatch, tmp_path, commits, state
+    monkeypatch, tmp_path, commits, any_commits, state
 ):
     code, log = a_decide_run(
         monkeypatch,
         tmp_path,
         commits=commits,
+        any_commits=any_commits,
         reviews=[an_approval("bob")],
         pull_requests=[{"number": 1}],
     )
@@ -646,6 +704,26 @@ def test_decide_counts_an_approval_from_someone_who_knows_the_code(
     assert len(posted) == 1
     assert posted[0]["payload"]["body"].startswith(shepherd.MARKER)
     assert posted[0]["token"] == "writer"
+
+
+def test_decide_says_when_nobody_knows_the_code(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        commits=[],
+        any_commits=[],
+        reviews=[an_approval("bob")],
+        pull_requests=[{"number": 1}],
+    )
+
+    assert code == 0
+    status = calls(log, "POST", "/statuses/head")
+    assert status[0]["payload"]["state"] == "success"
+    body = calls(log, "POST", "/issues/1/comments")[0]["payload"]["body"]
+    assert (
+        "- approvals: nobody committed to these paths since the cut-off, so "
+        "engineers counts any member" in body
+    )
 
 
 def test_decide_sets_every_profile_label_and_drops_the_stale_ones(monkeypatch, tmp_path):
@@ -1077,20 +1155,29 @@ def test_a_command_from_the_actions_bot_is_untrusted_too(monkeypatch, tmp_path):
     assert status[0]["payload"]["state"] == "pending"
 
 
-def test_the_state_round_trips_the_labelled_commits():
+def test_the_state_round_trips_blocked_labelled_and_skipped_commits():
     body = (
         f"{shepherd.STATE_MARKER} "
-        + json.dumps({"blocking_shas": ["one"], "triggered": ["two"]})
+        + json.dumps(
+            {"blocking_shas": ["one"], "triggered": ["two"], "skipped": {"three": "bob"}}
+        )
         + " -->"
     )
 
     state = shepherd._state({"body": body})
 
-    assert state == {"blocking_shas": ["one"], "triggered": ["two"]}
-    assert shepherd._state(None) == {"blocking_shas": [], "triggered": []}
-    assert shepherd._state({"body": "no state here"}) == {
-        "blocking_shas": [], "triggered": []
+    assert state == {
+        "blocking_shas": ["one"],
+        "triggered": ["two"],
+        "skipped": {"three": "bob"},
     }
+    empty = {"blocking_shas": [], "triggered": [], "skipped": {}}
+    assert shepherd._state(None) == empty
+    assert shepherd._state({"body": "no state here"}) == empty
+    # A state a person could have typed is not trusted either.
+    assert shepherd._state(
+        {"body": f"{shepherd.STATE_MARKER} {json.dumps({'skipped': 'bob'})} -->"}
+    ) == empty
 
 
 def test_the_comment_says_when_the_review_waits_for_tests(config, template_text):
@@ -1384,3 +1471,225 @@ def test_shadow_mode_would_move_it_back_to_draft_but_does_not(monkeypatch, tmp_p
         "- Would move back to draft: the AI review hasn't cleared this commit yet"
         in body
     )
+
+
+# --- /skip-ai-review --------------------------------------------------------
+
+
+def test_a_skip_comment_waives_the_ai_review_of_the_head(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[],
+        draft=True,
+        comment=a_skip_comment(),
+    )
+
+    assert code == 0
+    status = calls(log, "POST", "/statuses/head")
+    assert status[0]["payload"]["state"] == "success"
+    # A skipped commit is promoted like a cleared one.
+    assert draft_changes(log) == ["ready"]
+    posted = calls(log, "POST", "/issues/1/comments")[0]["payload"]["body"]
+    assert "| AI review | skipped by @bob for head |" in posted
+    # The waiver is recorded for later runs, in the App's own comment only.
+    assert shepherd._state({"body": posted})["skipped"] == {"head": "bob"}
+    # No CodeRabbit review is asked for: the person waived it.
+    assert the_label_added(log) is None
+
+
+def test_a_comment_decision_reads_the_pull_request_and_the_head_from_the_api(
+    monkeypatch, tmp_path
+):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[],
+        comment=a_skip_comment(),
+    )
+
+    assert code == 0
+    # The number comes from the issue, so there is no pull request search.
+    assert [entry for entry in log if entry["endpoint"].endswith("/pulls")] == []
+    assert len(calls(log, "GET", "/pulls/1")) == 1
+    # The artifacts come from the newest completed review-check run of that head.
+    runs = calls(log, "GET", "/workflows/review-check.yml/runs")
+    assert runs[0]["params"] == {
+        "head_sha": "head", "event": "pull_request", "per_page": 30,
+    }
+
+
+def test_a_skip_from_a_contributor_is_ignored_and_the_comment_says_why(
+    monkeypatch, tmp_path
+):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[],
+        comment=a_skip_comment(login="mallory", association="CONTRIBUTOR"),
+    )
+
+    assert code == 0
+    status = calls(log, "POST", "/statuses/head")
+    assert status[0]["payload"]["state"] == "pending"
+    assert "waiting for CodeRabbit" in status[0]["payload"]["description"]
+    posted = calls(log, "POST", "/issues/1/comments")[0]["payload"]["body"]
+    assert (
+        "- `/skip-ai-review` from @mallory was ignored: @mallory is not an owner, "
+        "a member or a collaborator of this repository" in posted
+    )
+    assert shepherd._state({"body": posted})["skipped"] == {}
+
+
+def test_a_skip_on_an_older_commit_does_not_waive_a_new_head(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        comments=[a_sticky(skipped={"older": "bob"})],
+    )
+
+    assert code == 0
+    status = calls(log, "POST", "/statuses/head")
+    assert status[0]["payload"]["state"] == "pending"
+    assert "waiting for CodeRabbit" in status[0]["payload"]["description"]
+
+
+def test_a_recorded_skip_applies_to_a_later_run_of_the_same_head(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        comments=[a_sticky(skipped={"head": "bob"})],
+    )
+
+    assert code == 0
+    assert calls(log, "POST", "/statuses/head")[0]["payload"]["state"] == "success"
+    patched = [entry for entry in log
+               if entry["method"] == "PATCH" and "/issues/comments/" in entry["endpoint"]]
+    assert "| AI review | skipped by @bob for head |" in patched[0]["payload"]["body"]
+
+
+def test_a_skip_also_waives_a_missing_chief_review(monkeypatch, tmp_path):
+    chief = AI_REVIEW_ONLY.replace("ai_reviewer: coderabbit", "ai_reviewer: chief")
+
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=chief,
+        commits=[],
+        reviews=[],
+        pull_requests=[],
+        draft=True,
+        comment=a_skip_comment(),
+    )
+
+    assert code == 0
+    assert calls(log, "POST", "/statuses/head")[0]["payload"]["state"] == "success"
+    assert draft_changes(log) == ["ready"]
+
+
+def test_a_skipped_commits_findings_stay_in_the_comment_as_advisory(
+    monkeypatch, tmp_path
+):
+    chief = AI_REVIEW_ONLY.replace("ai_reviewer: coderabbit", "ai_reviewer: chief")
+
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=chief,
+        commits=[],
+        reviews=[],
+        pull_requests=[],
+        ai_review={"findings": [{"severity": "P1", "file": "f", "title": "t"}]},
+        comment=a_skip_comment(),
+    )
+
+    assert code == 0
+    status = calls(log, "POST", "/statuses/head")
+    assert status[0]["payload"]["state"] == "success"
+    posted = calls(log, "POST", "/issues/1/comments")[0]["payload"]["body"]
+    assert "AI review: skipped, so its findings are advisory" in posted
+    assert "**P1** `f` t" in posted
+
+
+def test_shadow_mode_records_a_skip_and_promotes_nothing(monkeypatch, tmp_path):
+    shadow = AI_REVIEW_ONLY.replace("mode: enforce", "mode: shadow")
+
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=shadow,
+        commits=[],
+        reviews=[],
+        pull_requests=[],
+        draft=True,
+        comment=a_skip_comment(),
+    )
+
+    assert code == 0
+    assert draft_changes(log) == []
+    posted = calls(log, "POST", "/issues/1/comments")[0]["payload"]["body"]
+    assert "Shadow mode" in posted
+    assert "| AI review | skipped by @bob for head |" in posted
+    assert shepherd._state({"body": posted})["skipped"] == {"head": "bob"}
+
+
+def test_decide_ignores_a_comment_that_only_mentions_the_command(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[],
+        comment=a_skip_comment(body="Do not comment `/skip-ai-review` here.\n"),
+    )
+
+    assert code == 0
+    # Neither a status nor a comment: the comment asked for nothing.
+    assert log == []
+
+
+# --- new to the code --------------------------------------------------------
+
+
+def test_a_bot_author_with_history_is_not_new_to_the_code(monkeypatch, config):
+    # Agents push under their developer's account, so a bot login says nothing
+    # about who wrote the change: only the commit history does.
+    log = fake_api(monkeypatch, {"/commits": [{"sha": "one"}]})
+
+    newcomer = shepherd._new_to_the_code(
+        shepherd.github.Client("reader"), "o/r", config,
+        {"user": {"login": "copilot[bot]", "type": "Bot"}}, ["src/a.py"],
+    )
+
+    assert newcomer is False
+    # A merged review anywhere is no longer evidence, so there is no search.
+    assert [entry for entry in log if entry["endpoint"] == "/search/issues"] == []
+
+
+def test_an_author_without_history_is_new_to_the_code(monkeypatch, config):
+    fake_api(monkeypatch, {"/commits": []})
+
+    newcomer = shepherd._new_to_the_code(
+        shepherd.github.Client("reader"), "o/r", config,
+        {"user": {"login": "alice", "type": "User"}}, ["src/a.py"],
+    )
+
+    assert newcomer is True

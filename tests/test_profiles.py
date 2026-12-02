@@ -27,23 +27,17 @@ def test_glob_match(pattern, path, expected):
     assert profiles.glob_match(pattern, path) is expected
 
 
-def test_newcomer_wallet_ui_gets_both_profiles(config):
+def test_a_newcomer_matches_the_same_profiles_as_anyone(config):
+    # `new_to_the_code` is not a match: it only adds a profile's new-author block.
     plan = profiles.compose(
         config,
         changed_files=["wallet/src/Send.tsx"],
         new_to_the_code=True,
     )
 
-    assert plan["matched"] == ["user-facing", "new-to-the-code"]
-    assert plan["labels"] == ["profile:user-facing", "profile:new-to-the-code"]
-    requirements = plan["requirements"]
-    assert requirements["checks"] == ["unit", "e2e-main-journeys", "types", "lint"]
-    assert requirements["approvals"] == {
-        "frontend": {"count": 1, "knows_the_code": False},
-        "qa": {"count": 1, "knows_the_code": False},
-        "engineers": {"count": 1, "knows_the_code": True},
-    }
-    assert requirements["ai_review"] is True
+    assert plan["matched"] == ["user-facing"]
+    assert plan["labels"] == ["profile:user-facing"]
+    assert plan["requirements"]["checks"] == ["unit", "e2e-main-journeys"]
 
 
 def test_known_engineer_on_a_wallet_ui_change_keeps_the_qa_approval(config):
@@ -105,19 +99,18 @@ def test_docs_only_pull_request_skips_the_ai_review(config):
     assert plan["requirements"]["approvals"] == {}
 
 
-def test_a_newcomers_docs_pull_request_still_needs_a_person(config):
+def test_a_newcomers_docs_pull_request_stays_cheap(config):
+    # `docs` matches and `standard` does not, so `standard`'s new-author block
+    # has nothing to add: a documentation-only change stays the cheapest.
     plan = profiles.compose(
         config,
         changed_files=["docs/setup.md", "README.md"],
         new_to_the_code=True,
     )
 
-    assert plan["matched"] == ["new-to-the-code", "docs"]
-    assert plan["labels"] == ["profile:new-to-the-code", "profile:docs"]
-    assert plan["requirements"]["ai_review"] is True
-    assert plan["requirements"]["approvals"] == {
-        "engineers": {"count": 1, "knows_the_code": True}
-    }
+    assert plan["matched"] == ["docs"]
+    assert plan["requirements"]["ai_review"] is False
+    assert plan["requirements"]["approvals"] == {}
 
 
 def test_mixed_pull_request_is_not_docs(config):
@@ -139,14 +132,69 @@ def test_standard_is_the_default(config):
     assert plan["requirements"]["approvals"] == {}
 
 
-def test_an_agents_pull_request_is_new_to_the_code(config):
+def test_a_newcomers_standard_pull_request_needs_an_engineer_who_knows_it(config):
     plan = profiles.compose(
         config,
         changed_files=["scripts/deploy.sh"],
         new_to_the_code=True,
     )
 
-    assert plan["matched"] == ["new-to-the-code"]
+    assert plan["matched"] == ["standard"]
+    assert plan["requirements"]["approvals"] == {
+        "engineers": {"count": 1, "knows_the_code": True}
+    }
+
+    known = profiles.compose(
+        config,
+        changed_files=["scripts/deploy.sh"],
+        new_to_the_code=False,
+    )
+    assert known["requirements"]["approvals"] == {}
+
+
+def test_a_newcomers_critical_pull_request_needs_protocol_approvals_that_know_it(
+    config,
+):
+    plan = profiles.compose(
+        config,
+        changed_files=["contracts/Vault.sol"],
+        new_to_the_code=True,
+    )
+
+    # `{protocol: 2}` and `{protocol: 1, knows_the_code}` compose: the higher
+    # count stands, and `knows_the_code` holds because one block asks for it.
+    assert plan["requirements"]["approvals"] == {
+        "protocol": {"count": 2, "knows_the_code": True}
+    }
+
+
+def test_the_new_author_block_adds_suites_and_an_ai_review():
+    config = profiles.load(
+        """
+suites: {unit: make test, lint: make lint}
+profiles:
+  standard:
+    match: {default: true}
+    require:
+      checks: [unit]
+      if_author_is_new:
+        checks: [lint]
+        ai_review: true
+        approvals: {team: engineers, count: 1}
+"""
+    )
+
+    newcomer = profiles.compose(config, changed_files=["a.txt"], new_to_the_code=True)
+    known = profiles.compose(config, changed_files=["a.txt"], new_to_the_code=False)
+
+    assert newcomer["requirements"]["checks"] == ["unit", "lint"]
+    assert newcomer["requirements"]["ai_review"] is True
+    assert newcomer["requirements"]["approvals"] == {
+        "engineers": {"count": 1, "knows_the_code": False}
+    }
+    assert known["requirements"]["checks"] == ["unit"]
+    assert known["requirements"]["ai_review"] is False
+    assert known["requirements"]["approvals"] == {}
 
 
 def test_github_config_is_critical(config):
@@ -193,12 +241,10 @@ def test_a_truncated_file_list_matches_every_profile(config):
         files_truncated=True,
     )
 
-    assert plan["matched"] == [
-        "critical", "user-facing", "new-to-the-code", "standard", "docs"
-    ]
+    assert plan["matched"] == ["critical", "user-facing", "standard", "docs"]
     assert plan["labels"] == [
-        "profile:critical", "profile:user-facing", "profile:new-to-the-code",
-        "profile:standard", "profile:docs",
+        "profile:critical", "profile:user-facing", "profile:standard",
+        "profile:docs",
     ]
     assert plan["requirements"]["checks"] == [
         "unit", "invariants", "fuzz", "mutation-on-diff", "e2e-main-journeys",
@@ -208,16 +254,14 @@ def test_a_truncated_file_list_matches_every_profile(config):
         "protocol": {"count": 2, "knows_the_code": False},
         "frontend": {"count": 1, "knows_the_code": False},
         "qa": {"count": 1, "knows_the_code": False},
-        "engineers": {"count": 1, "knows_the_code": True},
     }
     assert plan["files_truncated"] is True
 
 
-def questions_for(config, changed_files, new_to_the_code=False, files_truncated=False):
+def questions_for(config, changed_files, files_truncated=False):
     return profiles.classifier_questions(
         config,
         changed_files=changed_files,
-        new_to_the_code=new_to_the_code,
         files_truncated=files_truncated,
     )
 
@@ -236,7 +280,7 @@ def test_no_questions_when_every_question_bearing_profile_matched(config):
     changed = [".github/workflows/review-check.yml", "wallet/src/Send.tsx"]
 
     assert profiles.matched_by_facts(
-        config, changed_files=changed, new_to_the_code=False
+        config, changed_files=changed
     ) == ["critical", "user-facing"]
     assert questions_for(config, changed) == []
 
@@ -298,7 +342,6 @@ def test_a_skip_classifier_profile_that_did_not_match_asks_nothing(config):
     [
         "{any_file_in: [docs/**]}",
         '{every_file_in: [docs/**], ask_classifier: ["Is this documentation?"]}',
-        "{every_file_in: [docs/**], new_to_the_code: true}",
     ],
 )
 def test_skip_classifier_needs_an_every_file_in_match_alone(match):
@@ -512,11 +555,45 @@ profiles:
             "    require: {checks: [unit]}\n",
             "unknown keys: globs",
         ),
+        (
+            "suites: {unit: make}\nagents: [codex]\nprofiles:\n  a:\n"
+            "    match: {default: true}\n    require: {checks: [unit]}\n",
+            "unknown keys: agents",
+        ),
+        (
+            "suites: {unit: make}\nprofiles:\n  a:\n"
+            "    match: {new_to_the_code: true}\n    require: {checks: [unit]}\n",
+            "unknown keys: new_to_the_code",
+        ),
     ],
 )
 def test_invalid_config_is_rejected(text, message):
     with pytest.raises(ValueError, match=message):
         profiles.load(text)
+
+
+@pytest.mark.parametrize(
+    "block, message",
+    [
+        ("{checks: [nope]}", "does not define"),
+        ("{approvals: {team: t, count: 1, extra: 1}}", "unknown keys"),
+        ("{if_author_is_new: {checks: [unit]}}", "unknown keys: if_author_is_new"),
+        ("[unit]", "must be a mapping"),
+    ],
+)
+def test_an_invalid_new_author_block_is_rejected(block, message):
+    with pytest.raises(ValueError, match=message):
+        profiles.load(
+            f"""
+suites: {{unit: make test}}
+profiles:
+  standard:
+    match: {{default: true}}
+    require:
+      checks: [unit]
+      if_author_is_new: {block}
+"""
+        )
 
 
 def test_bot_detection():

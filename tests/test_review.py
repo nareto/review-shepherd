@@ -302,3 +302,59 @@ def test_a_clean_pull_request_is_trusted():
     assert review.untrusted_reasons(
         [a_comment("looks good to me")], description="why"
     ) == []
+
+
+# --- /skip-ai-review --------------------------------------------------------
+
+
+def a_skip_comment(body=review.SKIP_COMMAND, login="bob", association="MEMBER"):
+    return {
+        "user": {"login": login, "type": "User"},
+        "author_association": association,
+        "body": body,
+    }
+
+
+@pytest.mark.parametrize("association", ["OWNER", "MEMBER", "COLLABORATOR"])
+def test_an_owner_a_member_or_a_collaborator_may_skip(association):
+    assert review.skip_refusal(a_skip_comment(association=association)) is None
+
+
+@pytest.mark.parametrize(
+    "association", ["CONTRIBUTOR", "NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", None]
+)
+def test_anyone_else_has_no_say(association):
+    assert "not an owner, a member or a collaborator" in review.skip_refusal(
+        a_skip_comment(association=association)
+    )
+
+
+def test_the_pull_requests_author_may_skip():
+    # The author is not excluded: a real role on the repository is the whole rule.
+    assert review.skip_refusal(
+        a_skip_comment(login="alice", association="OWNER")
+    ) is None
+
+
+def test_the_command_alone_on_a_line_asks_to_skip():
+    assert review.asks_to_skip("/skip-ai-review")
+    assert review.asks_to_skip("  /skip-ai-review  ")
+    assert review.asks_to_skip("Looks fine.\n\n/skip-ai-review\n\nThanks.")
+
+
+def test_a_mention_of_the_command_does_not_ask_to_skip():
+    assert not review.asks_to_skip("please don't use /skip-ai-review here")
+    assert not review.asks_to_skip("/skip-ai-review please")
+    assert not review.asks_to_skip("`/skip-ai-review`")
+    assert not review.asks_to_skip("")
+
+
+def test_a_command_inside_a_code_block_does_not_ask_to_skip():
+    assert not review.asks_to_skip("```\n/skip-ai-review\n```")
+    assert not review.asks_to_skip("~~~\n/skip-ai-review\n~~~")
+    # Once the block closes, the command counts again.
+    assert review.asks_to_skip("```\n/skip-ai-review\n```\n/skip-ai-review")
+
+
+def test_a_quoted_command_does_not_ask_to_skip():
+    assert not review.asks_to_skip("> /skip-ai-review")

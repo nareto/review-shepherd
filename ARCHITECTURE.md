@@ -6,10 +6,10 @@ How the review shepherd works, for readers who want to understand or change it. 
 
 A stage runs only when the matched profiles ask for it.
 
-1. **`review-check.yml`** jobs: `match` (profiles against paths and author), `classifier` (open questions), `plan` (final suites and AI review), one job per suite then `tests-done` (fails if a planned suite did not succeed), and chief's AI review. Each uploads an artifact.
+1. **`review-check.yml`** jobs: `match` (profiles against paths), `classifier` (open questions), `plan` (final suites and AI review), one job per suite then `tests-done` (fails if a planned suite did not succeed), and chief's AI review. Each uploads an artifact.
 2. **`review-decide.yml`**, job `decide`: labels, comments, promotes or demotes the draft, asks a reviewer, drives CodeRabbit, posts `review-shepherd/decision`, which the ruleset requires.
 
-`review-check.yml` runs on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`) and `pull_request_review`. `edited` covers a retarget, so a status for the old base cannot survive. A review event runs a `noop` job, which starts `decide`. `review-decide.yml` runs on `workflow_run`; a newer run for a head commit cancels an older one.
+`review-check.yml` runs on `pull_request` (`opened`, `synchronize`, `reopened`, `edited`) and `pull_request_review`. `edited` covers a retarget, so a status for the old base cannot survive. A review event runs a `noop` job, which starts `decide`. `review-decide.yml` runs on `workflow_run` and on `issue_comment` for a `/skip-ai-review` comment, which cannot go through `review-check` (its run's head is the default branch); decisions for one pull request run one at a time.
 
 ## Two workflows
 
@@ -24,12 +24,12 @@ Shepherd code, profiles and prompts come from the base commit in every job. The 
 
 Order is irrelevant.
 
-- **Union.** Suites of every matched profile, an AI review if any asks, per team the highest approval count. `knows_the_code` counts only reviewers who know the code.
+- **Union.** Suites of every matched profile, an AI review if any asks, per team the highest approval count; a profile's `if_author_is_new` block merges too when the author is new.
 - **Default.** `default: true` applies only when no condition matched, and a classifier answer does not remove it.
 - **Truncated file list.** The API returns at most 3,000 files. Past that, every profile matches.
 - **Off switch.** `everyone_needs_a_person: true` adds one `fallback_team` approval.
 
-"New to the code" uses the GitHub API. An author is familiar after committing to the changed files' directories (ten checked at most) or reviewing a merged pull request anywhere, within `history_months`. A login in `agents`, or any bot, is new.
+"New to the code" is the commit history, per folder: an author is new when they have no commit in any changed file's folder (ten checked at most) within `history_months`. Reviews elsewhere no longer count.
 
 `description`, `bug_cost` and `blocks_merge` are context only. Loading rejects an unknown key, a missing default, an undefined suite, or `skip_classifier` on a match wider than `every_file_in`.
 
@@ -63,6 +63,7 @@ Required when any matched profile sets `ai_review: true`. `ai_reviewer` picks wh
 - **When.** Once per head commit (the sticky comment remembers), when a profile asks, CodeRabbit has not decided, and, with `ai_review_after_tests`, the suites passed. The label is removed then re-added: GitHub emits no event for one already there.
 - **Unverified.** That an App's label starts a review. It is an ordinary `labeled` event; the first live run confirms it.
 - **Verdict.** `auto_approvals` makes CodeRabbit request changes while a Major or Critical finding stands, and approve once none does. The shepherd reads the latest `APPROVED` or `CHANGES_REQUESTED` review from `coderabbitai[bot]` on the head commit; otherwise the review is `waiting`. CodeRabbit's check run is ignored: it fails open on a skipped or rate-limited review.
+- **Resolved.** Resolving CodeRabbit's threads makes it approve, which the shepherd reads like any approval; `/skip-ai-review` is the manual way out.
 - **`max_merge_risk`.** CodeRabbit approves only a commit it rated, so an unrated one waits.
 - **Distrust rule.** `@coderabbitai review --with-config`, `@coderabbitai full review --with-config` in a comment, or an `@coderabbitai configuration override` block in the description, runs a review with someone's own settings. If found, the review is `untrusted`, the pull request stays pending, and the comment says what to delete.
 
@@ -71,6 +72,10 @@ Required when any matched profile sets `ai_review: true`. `ai_reviewer` picks wh
 - **chief:** per pull request. Matched profiles with `description`, `bug_cost` and `blocks_merge`, questions answered yes, required suites (marked passed when the review follows the tests). Cut at 15,000 characters.
 - **CodeRabbit:** per path, because a label carries nothing. `shepherd.py coderabbit-instructions` writes one `path_instructions` entry per glob under `any_file_in` or `every_file_in`, capped at 20,000 characters (it errors rather than cut). A test holds the template's copy to its output. It lacks what chief gets: classifier-added profiles, the answers, suite results.
 
+### Skipping
+
+`/skip-ai-review`, alone on a line, waives the AI review of the head commit it was processed for, for either reviewer: `skipped` promotes, demotes and statuses like `clear`, and its findings stay as advisory. Only an owner, a member or a collaborator may. The sticky comment records `{sha: login}`, so a later push is reviewed again; nothing else is waived. Shadow mode records it and promotes nothing.
+
 ## The decision
 
 `decide` recomputes everything from the base branch. Labels, comments and earlier runs are never a condition.
@@ -78,9 +83,9 @@ Required when any matched profile sets `ai_review: true`. `ai_reviewer` picks wh
 - **Fails closed.** Failing status when the profiles file is missing or invalid, classifier answers or chief's artifact are missing or malformed, a planned suite did not succeed, or `REVIEW_SHEPHERD_BOT` is unset. If no pull request matches the commit, no status is posted.
 - **Precedence.** A failed suite fails. Otherwise a blocking AI review fails, or is pending once rounds are used up. Otherwise anything pending is pending. Otherwise success.
 - **Rounds.** Each head commit with blocking AI findings is a round, kept in the sticky comment. After `max_ai_review_rounds` (3) it stops waiting on the AI and asks people.
-- **Draft.** In `enforce` mode a pull request is ready only once the shepherd has cleared its commit and nobody asks for changes on it. A draft is promoted when the AI review is not required, nothing blocks, or rounds are used up. A ready pull request goes back to draft while a required AI review is missing, waiting, untrusted, invalid or blocking below the cap, and while a person's latest review of the head commit requests changes (the status then stays pending too). A change request on an older commit no longer holds: the new commit goes through the AI review again, and when it clears, the person who asked is re-requested. The sticky comment names the rule that holds.
-- **Approvals.** Per team, people who approved the head commit, by their latest review. The author and bots (CodeRabbit included) never count. With `knows_the_code`, only reviewers with history on those paths count. An unreadable team counts as nobody approved.
-- **Asking a person.** In `enforce` mode, once the pull request is ready (the AI review cleared, is not required, or rounds are used up), a short team with no reviewer requested gets one member, not the author or a bot: preferring the person who requested changes on an earlier commit, then history on the changed paths, then fewest open requests. It checks at most six candidates (search allows 30 requests a minute).
+- **Draft.** In `enforce` mode a pull request is ready only once the shepherd has cleared its commit and nobody asks for changes on it. A draft is promoted when the AI review is not required or was skipped, nothing blocks, or rounds are used up. A ready pull request goes back to draft while a required AI review is missing, waiting, untrusted, invalid or blocking below the cap, and while a person's latest review of the head commit requests changes (the status then stays pending too). A change request on an older commit no longer holds: the new commit goes through the AI review again, and when it clears, the person who asked is re-requested. The sticky comment names the rule that holds.
+- **Approvals.** Per team, people who approved the head commit, by their latest review. The author and bots (CodeRabbit included) never count. With `knows_the_code`, only reviewers who committed to those folders count; when nobody did, any member counts and the comment says so. An unreadable team counts as nobody approved.
+- **Asking a person.** In `enforce` mode, once the pull request is ready (the AI review cleared or was skipped, is not required, or rounds are used up), a short team with no reviewer requested gets one member, not the author or a bot: preferring the person who requested changes on an earlier commit, then commits on the changed paths, then fewest open requests. It checks at most six candidates.
 - **Comment and status.** One sticky comment holds the requirements, what is missing, and cross-run state. `review-shepherd/decision` is the only status. In `shadow` mode it is always `success` and nothing is promoted, demoted or requested.
 
 ## What it trusts
