@@ -327,6 +327,23 @@ def cmd_decide(args):
             f"{current_head[:7]}; nothing to decide"
         )
         return 0
+    run = None
+    if comment is None:
+        # The results are the ones this commit's own `pull_request` run uploaded.
+        # A review event runs the `noop` job and completes in seconds, so this can
+        # run while that commit's own run is still going: the artifacts it would
+        # read are not there yet, and failing on them would post a red status that
+        # the real run corrects a minute later. That run's completion decides
+        # instead, and a commit with no status stays blocked by the ruleset.
+        run = github.completed_run(
+            reader, repo, WORKFLOW_FILE, head_sha, "pull_request"
+        )
+        if run is None:
+            print(
+                f"no completed {WORKFLOW_FILE} run for {head_sha[:7]} yet; "
+                "its own run decides"
+            )
+            return 0
     base_ref = pull_request["base"]["ref"]
     text = github.file_text(reader, repo, CONFIG_PATH, base_ref)
     if text is None:
@@ -370,7 +387,11 @@ def cmd_decide(args):
     skipped_by = skipped.get(head_sha)
 
     files, truncated = github.changed_files(reader, repo, number)
-    ai_review, tests, classified = _run_outputs(reader, repo, head_sha)
+    ai_review, tests, classified, run = _run_outputs(reader, repo, head_sha, run)
+    jobs = github.run_jobs(reader, repo, run["id"]) if run else {}
+    # The link people want is the run that holds the results, not the one that
+    # triggered this decision: a review event's run is the `noop`.
+    target_url = (run or {}).get("html_url") or target_url
     new_to_the_code = _new_to_the_code(reader, repo, config, pull_request, files)
     # The questions are recomputed here, from the base branch, so an artifact
     # that answers something else, or nothing at all, cannot be enough.
@@ -472,8 +493,10 @@ def cmd_decide(args):
 
     github.set_labels(writer, repo, number, plan["labels"])
     author = pull_request["user"]["login"]
-    body = _comment(config, plan, result, tests, ai_review, head_sha, author,
-                    ignored=ignored)
+    body = _comment(
+        config, plan, result, tests, ai_review, head_sha, author,
+        pull_request["draft"], ignored=ignored, run=run, jobs=jobs, reviews=reviews,
+    )
     _publish_comment(
         writer, repo, number, previous, state, body,
         {
@@ -502,7 +525,7 @@ def cmd_decide(args):
             _change_requests_before(reviews, author, head_sha),
         )
 
-    description = _describe(config, plan, result)
+    description = _describe(config, plan, result, head_sha)
     github.commit_status(writer, repo, head_sha, result["state"], description, target_url)
     print(f"{', '.join(plan['labels'])} {result['state']}: {description}")
     return 0
@@ -585,9 +608,11 @@ def _draft_on_push(reader, writer, repo, event):
     return 0
 
 
-def _run_outputs(reader, repo, head_sha):
-    """The AI review, the test results and the classifier's output for this commit."""
-    run = github.completed_run(reader, repo, WORKFLOW_FILE, head_sha, "pull_request")
+def _run_outputs(reader, repo, head_sha, run=None):
+    """The AI review, the test results, the classifier's output and their run."""
+    run = run or github.completed_run(
+        reader, repo, WORKFLOW_FILE, head_sha, "pull_request"
+    )
     found = github.artifacts(reader, repo, run["id"]) if run else {}
     ai_review = github.artifact_json(reader, found.get("ai-review"))
     tests = github.artifact_json(reader, found.get("tests"))
@@ -600,6 +625,7 @@ def _run_outputs(reader, repo, head_sha):
         ai_review if isinstance(ai_review, dict) else None,
         tests,
         classified if isinstance(classified, dict) else None,
+        run,
     )
 
 
@@ -787,7 +813,8 @@ def _new_to_the_code(client, repo, config, pull_request, files):
 # --- the comment and the status -------------------------------------------
 
 
-def _comment(config, plan, result, tests, ai_review, head_sha, author, ignored=()):
+def _comment(config, plan, result, tests, ai_review, head_sha, author, draft=False,
+             ignored=(), run=None, jobs=None, reviews=()):
     """What the shepherd says about this commit, as a person reads it.
 
     It carries no cross-run state: that goes in a line of its own, appended by
@@ -795,6 +822,14 @@ def _comment(config, plan, result, tests, ai_review, head_sha, author, ignored=(
     telling people and not the bookkeeping it keeps. It names the commit it
     evaluated, so the first decision for every new commit is a comment of its
     own.
+
+    Every row of the table is a link to where its result lives: the suite's job,
+    the AI review's review or job. A line under it links the run they came from.
+    Those URLs do not change for a run, so a later decision on the same results
+    still says the same thing and stays an edit instead of a new comment.
+
+    `draft` says whether the pull request was already a draft when the decision
+    started: a draft that is held there did not move, and the comment says so.
 
     When the ball is in the author's court, the first thing the comment says is
     so, and names them: an edit notifies nobody, and a new comment that does not
@@ -821,9 +856,14 @@ def _comment(config, plan, result, tests, ai_review, head_sha, author, ignored=(
 
     lines += ["| Requirement | State |", "| --- | --- |"]
     for suite in requirements["checks"]:
-        lines.append(f"| Tests: `{suite}` | {(tests or {}).get(suite, 'did not run')} |")
+        name = _linked(f"`{suite}`", _suite_job_url(suite, jobs))
+        lines.append(
+            f"| Tests: {name} | {(tests or {}).get(suite, 'did not run')} |"
+        )
     if requirements["ai_review"]:
-        lines.append(f"| AI review | {_ai_review_cell(config, result, head_sha)} |")
+        cell = _ai_review_cell(config, result, head_sha)
+        url = _ai_review_url(config, reviews, head_sha, jobs)
+        lines.append(f"| AI review | {_linked(cell, url)} |")
     for team, wanted in requirements["approvals"].items():
         lines.append(
             f"| {wanted['count']} approval(s) from `{team}` | "
@@ -832,11 +872,15 @@ def _comment(config, plan, result, tests, ai_review, head_sha, author, ignored=(
     if not (requirements["checks"] or requirements["approvals"]):
         lines.append("| Nothing | merges when the other checks pass |")
 
+    run_url = (run or {}).get("html_url")
+    if run_url:
+        lines += ["", f"Logs: [review-check run]({run_url})"]
+
     if ignored:
         lines += ["", *[f"- {message}" for message in ignored]]
 
     if result["draft_reasons"]:
-        verb = "Would move back to draft" if config["dry_run"] else "Moved back to draft"
+        verb = _draft_verb(config["dry_run"], draft)
         lines += ["", *[f"- {verb}: {reason}" for reason in result["draft_reasons"]]]
 
     if result["reasons"]:
@@ -866,6 +910,13 @@ def _comment(config, plan, result, tests, ai_review, head_sha, author, ignored=(
         "shepherd's only status.</sub>",
     ]
     return "\n".join(lines)
+
+
+def _draft_verb(dry_run, draft):
+    """What the comment says about a draft rule, from where the pull request started."""
+    if dry_run:
+        return "Would stay a draft" if draft else "Would move back to draft"
+    return "Stays a draft" if draft else "Moved back to draft"
 
 
 def _the_authors_turn(config, result, author):
@@ -913,8 +964,14 @@ def _commented_body(body, state):
     return body + "\n" + _state_line(state)
 
 
-def _describe(config, plan, result):
-    """The status description, which names every profile the PR matched."""
+def _describe(config, plan, result, head_sha=""):
+    """The status description, which names every profile the PR matched.
+
+    A blocking AI review is why the state is a failure, so it has to be what the
+    description says, ahead of the pending approvals that are true but not what
+    stops the merge. A waived AI review is part of the answer too, whichever
+    state the commit is in.
+    """
     labels = ", ".join(plan["labels"])
     if config["dry_run"]:
         wanted = []
@@ -928,9 +985,28 @@ def _describe(config, plan, result):
         return (f"dry run ({labels}): would require " + ", ".join(wanted))[
             :DESCRIPTION_LIMIT
         ]
+    skipped = _skipped_note(result)
     if result["state"] == "success":
-        return f"all requirements met ({labels})"[:DESCRIPTION_LIMIT]
-    return (result["failures"] or result["pending"] or result["reasons"] or ["blocked"])[0]
+        met = f"all requirements met, {skipped}" if skipped else "all requirements met"
+        return f"{met} ({labels})"[:DESCRIPTION_LIMIT]
+    if result["failures"]:
+        described = result["failures"][0]
+    elif result["blocking"] and not result["rounds_exhausted"]:
+        described = f"AI review: {_ai_review_cell(config, result, head_sha)}"
+    elif result["pending"]:
+        described = result["pending"][0]
+    else:
+        described = (result["reasons"] or ["blocked"])[0]
+    if skipped:
+        described = f"{described}; {skipped}"
+    return described[:DESCRIPTION_LIMIT]
+
+
+def _skipped_note(result):
+    """The status's word for a waived AI review, or nothing when it ran."""
+    if result.get("ai_review_state") != "skipped" or not result.get("skipped_by"):
+        return ""
+    return f"AI review skipped by @{result['skipped_by']}"
 
 
 def _ai_review_cell(config, result, head_sha):
@@ -963,6 +1039,33 @@ def _blocking_wanted(config, result):
     if config["ai_reviewer"] == profiles.CODERABBIT:
         return "fix CodeRabbit's requested changes"
     return f"fix {len(result['blocking'])} P0/P1 finding(s)"
+
+
+def _linked(text, url):
+    """The text as a link where there is a URL for it, and plain where there is none."""
+    return f"[{text}]({url})" if url else text
+
+
+def _suite_job_url(suite, jobs):
+    """The log of a suite's job: the matrix names it `tests (<suite>, <command>)`."""
+    prefix = f"tests ({suite},"
+    for name, url in (jobs or {}).items():
+        if name.startswith(prefix):
+            return url
+    return None
+
+
+def _ai_review_url(config, reviews, head_sha, jobs):
+    """Where the AI review's row links: its review for CodeRabbit, its job for chief."""
+    if config["ai_reviewer"] == profiles.CODERABBIT:
+        # The latest review CodeRabbit left on this commit, whatever its verdict.
+        for review in reversed(reviews):
+            login = ((review.get("user") or {}).get("login") or "").lower()
+            if login == evaluate.CODERABBIT_LOGIN and review.get("commit_id") == head_sha:
+                return review.get("html_url")
+        return None
+    jobs = jobs or {}
+    return jobs.get("ai-review") or jobs.get("ai-review-after-tests")
 
 
 def _reviewer_name(config):

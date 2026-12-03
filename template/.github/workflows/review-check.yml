@@ -284,7 +284,12 @@ jobs:
 
   tests:
     needs: plan
-    if: github.event_name == 'pull_request' && needs.plan.outputs.suites != '[]'
+    # `!cancelled()` and the plan's own result, not the implicit `success()`: that
+    # one is false whenever any job upstream was skipped, and `classifier` is
+    # skipped whenever no question is open, so every suite would be skipped.
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      github.event_name == 'pull_request' && needs.plan.outputs.suites != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -380,6 +385,7 @@ jobs:
     needs: plan
     # `ai_review_after_tests: false`: the review runs alongside the tests.
     if: >-
+      !cancelled() && needs.plan.result == 'success' &&
       github.event_name == 'pull_request' &&
       needs.plan.outputs.ai_review == 'true' &&
       needs.plan.outputs.ai_reviewer == 'chief' &&
@@ -566,6 +572,7 @@ jobs:
     # `ai_review_after_tests: true`, the default: no review of a commit whose
     # suites did not pass. A failing suite already fails the decision.
     if: >-
+      !cancelled() && needs.plan.result == 'success' &&
       github.event_name == 'pull_request' &&
       needs.plan.outputs.ai_review == 'true' &&
       needs.plan.outputs.ai_reviewer == 'chief' &&

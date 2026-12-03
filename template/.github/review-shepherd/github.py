@@ -196,7 +196,12 @@ def committed_since(client, repo, directories, since, author=None):
 
 
 def completed_run(client, repo, workflow_file, head_sha, event):
-    """The newest completed run of one workflow for a commit and event."""
+    """The newest finished run of one workflow for a commit and event.
+
+    A cancelled run is not one: a newer run for the same commit replaced it,
+    an edit of the description for instance, and it uploaded no results. Read as
+    finished, it would fail every suite as missing while its replacement runs.
+    """
     answer = client.get(
         f"/repos/{repo}/actions/workflows/{workflow_file}/runs",
         head_sha=head_sha,
@@ -204,9 +209,30 @@ def completed_run(client, repo, workflow_file, head_sha, event):
         per_page=30,
     )
     for run in (answer or {}).get("workflow_runs", []):
-        if run.get("status") == "completed":
+        if run.get("status") == "completed" and run.get("conclusion") != "cancelled":
             return run
     return None
+
+
+def run_jobs(client, repo, run_id):
+    """A run's jobs by name, with the URL each job's log opens on.
+
+    The endpoint answers `{total_count, jobs}`, not a list, so `paginate` does
+    not apply.
+    """
+    jobs, page = [], 1
+    while True:
+        answer = client.get(
+            f"/repos/{repo}/actions/runs/{run_id}/jobs", per_page=100, page=page
+        )
+        batch = (answer or {}).get("jobs") if isinstance(answer, dict) else None
+        if not batch:
+            break
+        jobs.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    return {job["name"]: job.get("html_url") for job in jobs if job.get("name")}
 
 
 def artifacts(client, repo, run_id):

@@ -74,6 +74,48 @@ def test_a_short_file_list_is_not_truncated():
     assert truncated is False
 
 
+def test_a_runs_jobs_are_its_names_and_the_urls_their_logs_open_on():
+    # The endpoint's real shape: an object with the jobs under `jobs`.
+    def handler(path, params):
+        assert path == "/repos/o/r/actions/runs/9/jobs"
+        if params["page"] > 1:
+            return {"total_count": 2, "jobs": []}
+        return {"total_count": 2, "jobs": [
+            {"name": "tests (unit, make test-unit)", "html_url": "https://github.test/unit"},
+            {"name": "tests-done", "html_url": "https://github.test/done"},
+        ]}
+
+    jobs = github.run_jobs(FakeClient(handler), "o/r", 9)
+
+    assert jobs == {
+        "tests (unit, make test-unit)": "https://github.test/unit",
+        "tests-done": "https://github.test/done",
+    }
+
+
+def test_a_cancelled_run_is_not_a_finished_one():
+    # An edit of the description starts a new run that cancels the one in
+    # progress: the newest finished run is the older one that did finish.
+    def handler(path, params):
+        assert path == "/repos/o/r/actions/workflows/review-check.yml/runs"
+        return {"workflow_runs": [
+            {"id": 3, "status": "in_progress", "conclusion": None},
+            {"id": 2, "status": "completed", "conclusion": "cancelled"},
+            {"id": 1, "status": "completed", "conclusion": "failure"},
+        ]}
+
+    run = github.completed_run(FakeClient(handler), "o/r", "review-check.yml", "sha", "pull_request")
+
+    assert run["id"] == 1
+
+
+def test_only_a_cancelled_run_means_no_results_yet():
+    def handler(path, params):
+        return {"workflow_runs": [{"id": 2, "status": "completed", "conclusion": "cancelled"}]}
+
+    assert github.completed_run(FakeClient(handler), "o/r", "review-check.yml", "sha", "pull_request") is None
+
+
 def test_an_artifact_that_is_missing_or_too_big_is_no_output():
     client = FakeClient(lambda path, params: pytest.fail(f"unexpected call for {path}"))
 

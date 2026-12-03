@@ -258,6 +258,48 @@ def test_the_status_names_every_matched_profile_when_everything_is_met(config):
     assert description == "all requirements met (profile:critical, profile:user-facing)"
 
 
+def test_the_status_names_the_ai_review_that_blocks_before_the_missing_approval(
+    monkeypatch, tmp_path
+):
+    # The state is a failure because CodeRabbit asked for changes, so that is what
+    # the status has to say, not the approval that is also still missing.
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_AND_APPROVAL,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[a_coderabbit_review("CHANGES_REQUESTED")],
+        pull_requests=[{"number": 1}],
+    )
+
+    assert code == 0
+    status = calls(log, "POST", "/statuses/head")
+    assert status[0]["payload"]["state"] == "failure"
+    assert status[0]["payload"]["description"] == (
+        "AI review: CodeRabbit requested changes"
+    )
+
+
+def test_the_status_appends_a_skipped_ai_review_to_what_holds(config):
+    plan = profiles.compose(
+        config, changed_files=["docs/setup.md"], new_to_the_code=False
+    )
+    result = {
+        "state": "pending",
+        "failures": [],
+        "blocking": [],
+        "pending": ["approvals: qa needs 1, has 0"],
+        "reasons": [],
+        "ai_review_state": "skipped",
+        "skipped_by": "alice",
+    }
+
+    assert shepherd._describe(config, plan, result) == (
+        "approvals: qa needs 1, has 0; AI review skipped by @alice"
+    )
+
+
 class FakeApi:
     """Stands in for github.Client: the few reads that `plan` makes."""
 
@@ -614,7 +656,7 @@ def a_decide_run(monkeypatch, tmp_path, *, commits, reviews, pull_requests,
                  files=({"filename": "contracts/Vault.sol"},), labels=(), body="",
                  engineers=("bob",), teams=None, comment=None, any_commits=None,
                  action=None, run_event="pull_request", author="alice",
-                 state="open", head="head"):
+                 state="open", head="head", runs=None, jobs=()):
     """Run `shepherd.py decide` end to end: the reads and writes go to the fake API.
 
     `commits` answers a commit query filtered by author, `any_commits` the one
@@ -626,6 +668,9 @@ def a_decide_run(monkeypatch, tmp_path, *, commits, reviews, pull_requests,
     event that started it. `teams` maps a team slug to its logins, on top of
     `engineers`. `head` is the commit the pull request has now: the run is always
     for the commit `head`, so another value is a run a newer push has replaced.
+    `runs` are the completed `pull_request` runs of review-check for that commit,
+    one by default, and `jobs` the jobs of that run, each with the name and URL
+    GitHub gives it.
     """
     if any_commits is None:
         any_commits = commits
@@ -689,9 +734,17 @@ def a_decide_run(monkeypatch, tmp_path, *, commits, reviews, pull_requests,
         "/issues/1/labels": [{"name": label} for label in labels],
         "/issues/1/comments": list(comments),
         "/actions/workflows/review-check.yml/runs": {
-            "workflow_runs": [{"id": 9, "status": "completed"}]
+            "workflow_runs": (
+                [{
+                    "id": 9,
+                    "status": "completed",
+                    "html_url": "https://github.test/review-check-run",
+                }]
+                if runs is None else list(runs)
+            )
         },
         "/actions/runs/9/artifacts": {"artifacts": artifacts},
+        "/actions/runs/9/jobs": {"total_count": len(jobs), "jobs": list(jobs)},
         "/pulls": [],
         **{
             f"/orgs/o/teams/{team}/members": [
@@ -1420,6 +1473,49 @@ def test_a_failing_suite_keeps_a_ready_pull_request_a_draft(monkeypatch, tmp_pat
     )
 
 
+def test_a_pull_request_that_was_already_a_draft_stays_one(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=TESTS_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        tests={"unit": "failure"},
+        draft=True,
+    )
+
+    assert code == 0
+    assert draft_changes(log) == []
+    # It was a draft before the decision, so nothing moved it back.
+    assert (
+        "- Stays a draft: the tests haven't passed on this commit"
+        in the_posted_body(log)
+    )
+
+
+def test_a_dry_run_on_a_draft_says_it_would_stay_one(monkeypatch, tmp_path):
+    dry_run = TESTS_ONLY.replace("dry_run: false", "dry_run: true")
+
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=dry_run,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        tests={"unit": "failure"},
+        draft=True,
+    )
+
+    assert code == 0
+    assert draft_changes(log) == []
+    assert (
+        "- Would stay a draft: the tests haven't passed on this commit"
+        in the_posted_body(log)
+    )
+
+
 def test_passing_tests_let_a_draft_go_when_nothing_else_holds_it(monkeypatch, tmp_path):
     code, log = a_decide_run(
         monkeypatch,
@@ -1598,6 +1694,26 @@ def test_a_skip_comment_waives_the_ai_review_of_the_head(monkeypatch, tmp_path):
     assert the_label_added(log) is None
 
 
+def test_the_status_says_who_skipped_the_ai_review(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[],
+        draft=True,
+        comment=a_skip_comment(),
+    )
+
+    assert code == 0
+    status = calls(log, "POST", "/statuses/head")
+    assert status[0]["payload"]["state"] == "success"
+    assert status[0]["payload"]["description"] == (
+        "all requirements met, AI review skipped by @bob (profile:standard)"
+    )
+
+
 def test_a_comment_decision_reads_the_pull_request_and_the_head_from_the_api(
     monkeypatch, tmp_path
 ):
@@ -1620,6 +1736,10 @@ def test_a_comment_decision_reads_the_pull_request_and_the_head_from_the_api(
     assert runs[0]["params"] == {
         "head_sha": "head", "event": "pull_request", "per_page": 30,
     }
+    # The status links that run, not the comment: it is where the logs are.
+    assert calls(log, "POST", "/statuses/head")[0]["payload"]["target_url"] == (
+        "https://github.test/review-check-run"
+    )
 
 
 def test_a_skip_from_a_contributor_is_ignored_and_the_comment_says_why(
@@ -2172,6 +2292,116 @@ def test_a_bot_author_is_not_mentioned(monkeypatch, tmp_path):
     assert "@copilot[bot]" not in the_posted_body(log)
 
 
+def test_a_comment_links_the_run_and_each_suites_job(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=TESTS_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        tests={"unit": "success"},
+        jobs=(
+            {
+                "name": "tests (unit, make test-unit)",
+                "html_url": "https://github.test/job-unit",
+            },
+            {"name": "tests-done", "html_url": "https://github.test/job-tests-done"},
+        ),
+    )
+
+    assert code == 0
+    body = the_posted_body(log)
+    assert "| Tests: [`unit`](https://github.test/job-unit) | success |" in body
+    assert "Logs: [review-check run](https://github.test/review-check-run)" in body
+
+
+def test_a_suite_with_no_job_of_its_own_keeps_a_plain_name(monkeypatch, tmp_path):
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=TESTS_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        tests={"unit": "success"},
+        jobs=(),
+    )
+
+    assert code == 0
+    assert "| Tests: `unit` | success |" in the_posted_body(log)
+
+
+def test_the_ai_review_row_links_to_coderabbits_review(monkeypatch, tmp_path):
+    review = {
+        **a_coderabbit_review("CHANGES_REQUESTED"),
+        "html_url": "https://github.test/coderabbit-review",
+    }
+
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[review],
+        pull_requests=[{"number": 1}],
+    )
+
+    assert code == 0
+    assert (
+        "| AI review | [CodeRabbit requested changes]"
+        "(https://github.test/coderabbit-review) |" in the_posted_body(log)
+    )
+
+
+def test_the_ai_review_row_links_to_chiefs_job(monkeypatch, tmp_path):
+    chief = AI_REVIEW_ONLY.replace("ai_reviewer: coderabbit", "ai_reviewer: chief")
+
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=chief,
+        commits=[],
+        ai_review={"findings": []},
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        jobs=(
+            {
+                "name": "ai-review-after-tests",
+                "html_url": "https://github.test/job-ai-review",
+            },
+        ),
+    )
+
+    assert code == 0
+    assert (
+        "| AI review | [nothing blocking](https://github.test/job-ai-review) |"
+        in the_posted_body(log)
+    )
+
+
+def test_the_status_links_the_run_that_holds_the_results(monkeypatch, tmp_path):
+    # The event's own run is the `noop` on a review event: what people want is
+    # the run whose jobs have the logs.
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=TESTS_ONLY,
+        commits=[],
+        reviews=[],
+        pull_requests=[{"number": 1}],
+        tests={"unit": "success"},
+    )
+
+    assert code == 0
+    assert calls(log, "POST", "/statuses/head")[0]["payload"]["target_url"] == (
+        "https://github.test/review-check-run"
+    )
+    # The run is looked up once and handed to the artifact read, not twice.
+    assert len(calls(log, "GET", "/workflows/review-check.yml/runs")) == 1
+
+
 # --- the pipeline starting on a push ----------------------------------------
 
 
@@ -2277,6 +2507,29 @@ def test_a_finished_run_for_a_replaced_commit_decides_nothing(monkeypatch, tmp_p
     assert code == 0
     # No comment about a commit nobody is waiting for, no label, no draft move
     # and no status: the newer commit's own run decides.
+    assert [entry for entry in log if entry["method"] != "GET"] == []
+
+
+def test_a_review_event_decides_nothing_while_the_commits_own_run_is_running(
+    monkeypatch, tmp_path
+):
+    # A dismissed approval fires `pull_request_review`, whose run is the `noop` and
+    # completes in seconds, while the commit's own run is still going: there are
+    # no results to decide on, and its own completion decides.
+    code, log = a_decide_run(
+        monkeypatch,
+        tmp_path,
+        config=AI_REVIEW_ONLY,
+        commits=[],
+        reviews=[a_coderabbit_review("CHANGES_REQUESTED")],
+        pull_requests=[{"number": 1}],
+        run_event="pull_request_review",
+        runs=[],
+    )
+
+    assert code == 0
+    # No comment, no label, no draft move, no status: a commit with no status
+    # yet stays blocked by the ruleset.
     assert [entry for entry in log if entry["method"] != "GET"] == []
 
 

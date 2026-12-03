@@ -383,6 +383,17 @@ def test_the_label_the_shepherd_adds_is_the_one_the_template_turns_on(config):
     assert settings["reviews"]["auto_review"]["labels"] == [shepherd.AI_REVIEW_LABEL]
 
 
+def test_the_template_reviews_every_commit_and_leaves_the_description_alone():
+    # Off, CodeRabbit skips every commit after the first, label or not; the
+    # default pause stops it after five; a summary in the description is an
+    # `edited` event that re-runs review-check.
+    reviews = yaml.safe_load(CODERABBIT.read_text(encoding="utf-8"))["reviews"]
+
+    assert reviews["auto_review"]["auto_incremental_review"] is True
+    assert reviews["auto_review"]["auto_pause_after_reviewed_commits"] == 0
+    assert reviews["high_level_summary_in_walkthrough"] is True
+
+
 def a_comment(body, url=None):
     # The author is in the shape, and the rule no longer reads it: any comment
     # that asks for a CodeRabbit review with settings of its own counts.

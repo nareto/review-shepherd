@@ -1,12 +1,22 @@
 # CodeRabbit's settings, for the shepherd's default AI reviewer.
 #
 # Copy to `.coderabbit.yaml` at the repository root. Automatic reviews are off,
-# and the shepherd starts one itself by adding the `ai-review` label, once per
-# head commit: CodeRabbit acts only on commands from accounts that hold one of
-# its review seats, and a label is its documented opt-in, so the review that
-# runs is an ordinary one with the configuration committed on the default
-# branch. The label under `auto_review.labels` has to match AI_REVIEW_LABEL in
-# shepherd.py.
+# and the shepherd starts the first one itself by adding the `ai-review` label:
+# CodeRabbit acts only on commands from accounts that hold one of its review
+# seats, and a label is its documented opt-in, so the review that runs is an
+# ordinary one with the configuration committed on the default branch. The label
+# under `auto_review.labels` has to match AI_REVIEW_LABEL in shepherd.py.
+#
+# The label opts the pull request in once. Every later commit is what CodeRabbit
+# calls an incremental review, and it reviews those only while
+# `auto_incremental_review` is on: off, it skips every commit after the first,
+# label or not, and the pull request waits for a verdict that never comes. So a
+# later commit is reviewed as soon as it is pushed, without waiting for the
+# suites.
+#
+# The summary goes in CodeRabbit's own comment, not the description: an edit of
+# the description re-runs review-check, and the classifier would read
+# CodeRabbit's summary as the author's.
 #
 # Automatic approvals are what turns CodeRabbit into a verdict: it requests
 # changes while something blocks, and approves the commit it reviewed once
@@ -26,8 +36,10 @@ reviews:
   auto_review:
     enabled: false            # only the shepherd's label starts a review
     labels: ["ai-review"]     # the label the shepherd adds; keep it in sync with shepherd.py
-    auto_incremental_review: false  # a later push is not reviewed until the shepherd labels again
+    auto_incremental_review: true   # off, CodeRabbit never reviews a commit after the first
+    auto_pause_after_reviewed_commits: 0  # the default, 5, stops reviewing a pull request after five commits
     drafts: true              # CodeRabbit skips draft PRs by default; the shepherd opens every PR as a draft
+  high_level_summary_in_walkthrough: true  # the summary in CodeRabbit's comment, never in the description
   auto_approvals:
     enabled: true                  # request changes on blocking findings, approve the reviewed commit once fixed
     min_blocking_severity: major   # block on Major and Critical findings

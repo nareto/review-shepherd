@@ -8,7 +8,7 @@ People only review pull requests that are not drafts. GitHub's pull request list
 
 Agents open pull requests as drafts (`gh pr create --draft --template pull_request_template.md`). The shepherd sends a ready pull request back to draft at once on every push, and keeps it a draft until every required suite passed, the AI review allows it and nobody requests changes.
 
-The shepherd posts a new comment whenever what it says changes, and nothing when it would repeat itself, so the pull request keeps a log. When a suite failed, or the AI review blocks, the comment opens with an @-mention of the author.
+The shepherd posts a new comment whenever what it says changes, and nothing when it would repeat itself, so the pull request keeps a log. When a suite failed, or the AI review blocks, the comment opens with an @-mention of the author. Every row of its table links where the result lives (the suite's job, the AI review's review or job), and the status says when the AI review was skipped and by whom.
 
 An owner, a member or a collaborator can comment `/skip-ai-review`, alone on a line, to waive the AI review of the pull request's current commit. A later push is reviewed again. It waives nothing else. The shepherd's next comment says who skipped it.
 
@@ -70,7 +70,7 @@ gh pr create --draft --template pull_request_template.md
 - **`coderabbit`** (default):
   - Install the [CodeRabbit](https://coderabbit.ai/) GitHub App on the repository. Plan: Essentials or above.
   - Create the `ai-review` label. `.coderabbit.yaml` keeps automatic reviews off and lists it in `auto_review.labels`. It must match `AI_REVIEW_LABEL` in `shepherd.py`.
-  - In CodeRabbit's repository settings, set **Configuration source** to the default branch and **Allow configuration changes from trusted PRs** off.
+  - In CodeRabbit's repository settings, set **Configuration source** to the default branch, so it reads `.coderabbit.yaml` from there, and turn **Allow configuration changes from trusted PRs** off, so a pull request cannot loosen its own review. Configuration source is a GitHub Cloud setting that only a CodeRabbit organization admin can change: the trusted-PRs option appears once you choose the default branch, and it is on by default. CodeRabbit is free on public repositories.
   - When the profiles are final, paste this command's output into `.coderabbit.yaml`, indented four spaces under `reviews.path_instructions`. Rerun it when a profile or glob changes.
 
     ```bash
@@ -129,7 +129,7 @@ gh api --method PUT "repos/OWNER/REPO/rulesets/RULESET_ID" --input ruleset-with-
 gh api "repos/OWNER/REPO/rulesets/RULESET_ID" | jq '.rules[] | select(.type == "required_status_checks")'
 ```
 
-Not run against a real repository. The `PUT` replaces the whole ruleset: read the file first, then check that `integration_id` survived.
+The `PUT` replaces the whole ruleset: read the file first, then check that `integration_id` survived. The ruleset editor still lists the check with any source until you pin it this way.
 
 Then remove `dry_run: true` if you set it, and set `everyone_needs_a_person: true` (one `fallback_team` approval everywhere) for a month. Then loosen one profile at a time, watching its reverts.
 
@@ -174,6 +174,7 @@ Ask in one batch.
 - Never merge the classifier and AI review jobs. Each holds only its own key.
 - Never let a missing answer, or a check that did not run, pass. A planned suite missing from `tests.json` must fail.
 - Never change the CodeRabbit label, the `@coderabbitai` distrust rule in `review.py`, or `review-prompt.md`.
+- Never comment `/skip-ai-review` unless the human asks you to. A waiver is the human's call, and it is logged under their login.
 - Never take `.github/**` or `.coderabbit.yaml` out of `critical`, even if asked.
 - Never edit the Python in `.github/review-shepherd/`. If it lacks something, say so and stop.
 - Never create the ruleset or add repository secrets. Those are the human's.
